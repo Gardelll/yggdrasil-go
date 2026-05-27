@@ -45,6 +45,17 @@ export default function UploadTextureForm(props: {
   const [type, setType] = React.useState('skin')
   const [model, setModel] = React.useState('default')
 
+  const clearFileSelection = () => {
+    setFilePath('')
+    if (fileInputElem.current) fileInputElem.current.value = ''
+  }
+
+  const handleTypeChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+    setType(event.target.value)
+    clearFileSelection()
+    setUrl('')
+  }
+
   const handleFilePathChange = (event: React.ChangeEvent<HTMLInputElement>) => {
     setFilePath(event.target.value)
 
@@ -152,11 +163,11 @@ export default function UploadTextureForm(props: {
             <Label className="mb-2 block">材质类别:</Label>
             <div className="flex gap-4">
               <label className="flex items-center gap-2 cursor-pointer">
-                <input type="radio" name="type" value="skin" checked={type === 'skin'} onChange={e => setType(e.target.value)} />
+                <input type="radio" name="type" value="skin" checked={type === 'skin'} onChange={handleTypeChange} />
                 皮肤
               </label>
               <label className="flex items-center gap-2 cursor-pointer">
-                <input type="radio" name="type" value="cape" checked={type === 'cape'} onChange={e => setType(e.target.value)} />
+                <input type="radio" name="type" value="cape" checked={type === 'cape'} onChange={handleTypeChange} />
                 披风
               </label>
             </div>
