@@ -20,6 +20,11 @@ func TestMemoryIndexedCache(t *testing.T) {
 	testIndexedCacheBasic(t, c, "memory_indexed")
 }
 
+func TestMemoryIndexedCacheRemoveClearsIndex(t *testing.T) {
+	c := NewMemoryIndexedCache[string](100)
+	testIndexedCacheRemoveClearsIndex(t, c, "memory_indexed")
+}
+
 func TestNewCacheDefault(t *testing.T) {
 	// nil config should return memory cache
 	c := NewCache[string](nil, "test", 100)
@@ -106,5 +111,46 @@ func testIndexedCacheBasic(t *testing.T, c IndexedCache[string], label string) {
 	v, ok := c.Get("b1")
 	if !ok || v != "v3" {
 		t.Errorf("[%s] expected group2 key to survive", label)
+	}
+}
+
+// testIndexedCacheRemoveClearsIndex asserts the contract that after Remove(key)
+// the indexed key is no longer reported by GetByIndex. This guards against the
+// backend leaving ghost members in the index set, which previously caused
+// TokenService.UpdateProfile to loop over phantom tokens.
+func testIndexedCacheRemoveClearsIndex(t *testing.T, c IndexedCache[string], label string) {
+	t.Helper()
+	_ = c.SetWithIndex("token-A", "vA", 0, "profile1")
+	_ = c.SetWithIndex("token-B", "vB", 0, "profile1")
+
+	keys := c.GetByIndex("profile1")
+	if len(keys) != 2 {
+		t.Fatalf("[%s] expected 2 keys before Remove, got %d (%v)", label, len(keys), keys)
+	}
+
+	if !c.Remove("token-A") {
+		t.Fatalf("[%s] Remove returned false for existing key", label)
+	}
+
+	// Data key gone.
+	if _, ok := c.Get("token-A"); ok {
+		t.Errorf("[%s] expected miss for removed key", label)
+	}
+
+	// Index set must no longer contain the removed key.
+	after := c.GetByIndex("profile1")
+	for _, k := range after {
+		if k == "token-A" {
+			t.Errorf("[%s] index still contains removed key (ghost member): %v", label, after)
+			break
+		}
+	}
+	if len(after) != 1 || after[0] != "token-B" {
+		t.Errorf("[%s] expected index to contain only [token-B], got %v", label, after)
+	}
+
+	// Sibling key still works end-to-end.
+	if v, ok := c.Get("token-B"); !ok || v != "vB" {
+		t.Errorf("[%s] expected sibling key to survive (got %q ok=%v)", label, v, ok)
 	}
 }

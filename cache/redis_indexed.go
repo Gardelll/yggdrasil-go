@@ -11,16 +11,18 @@ import (
 
 // redisRawIndexedCache implements RawIndexedCache backed by Redis.
 type redisRawIndexedCache struct {
-	client    redis.Cmdable
-	prefix    string
-	idxPrefix string
+	client     redis.Cmdable
+	prefix     string
+	idxPrefix  string
+	metaPrefix string
 }
 
 func newRedisRawIndexedCache(client redis.Cmdable, prefix string) *redisRawIndexedCache {
 	return &redisRawIndexedCache{
-		client:    client,
-		prefix:    prefix,
-		idxPrefix: prefix + "idx:",
+		client:     client,
+		prefix:     prefix,
+		idxPrefix:  prefix + "idx:",
+		metaPrefix: prefix + "meta:",
 	}
 }
 
@@ -30,6 +32,14 @@ func (r *redisRawIndexedCache) key(k string) string {
 
 func (r *redisRawIndexedCache) idxKey(indexKey string) string {
 	return r.idxPrefix + indexKey
+}
+
+// metaKey stores the reverse mapping key -> indexKey so Remove can clean up
+// the index set without scanning. Without it, Remove would only DEL the data
+// key and leave stale members in the index set, causing GetByIndex to return
+// ghost keys.
+func (r *redisRawIndexedCache) metaKey(k string) string {
+	return r.metaPrefix + k
 }
 
 func (r *redisRawIndexedCache) GetRaw(key string) ([]byte, bool) {
@@ -51,6 +61,9 @@ func (r *redisRawIndexedCache) SetRawWithIndex(key string, data []byte, ttl time
 	pipe.Set(ctx, r.key(key), data, ttl)
 	if indexKey != "" {
 		pipe.SAdd(ctx, r.idxKey(indexKey), key)
+		// Persist the reverse mapping so Remove(key) can locate the index set.
+		// TTL mirrors the data key so meta keys do not leak when the data expires.
+		pipe.Set(ctx, r.metaKey(key), indexKey, ttl)
 		// Do not set TTL on the index set itself — individual data keys have their own TTL.
 		// The index set is cleaned up via RemoveByIndex or when all members are expired.
 	}
@@ -60,8 +73,20 @@ func (r *redisRawIndexedCache) SetRawWithIndex(key string, data []byte, ttl time
 
 func (r *redisRawIndexedCache) Remove(key string) bool {
 	ctx := context.Background()
-	result, err := r.client.Del(ctx, r.key(key)).Result()
-	return err == nil && result > 0
+	// Look up the indexKey associated with this cache key so we can SREM it
+	// from the index set. Without this step the index set retains stale
+	// members and GetByIndex returns ghost keys.
+	indexKey, _ := r.client.Get(ctx, r.metaKey(key)).Result()
+	pipe := r.client.Pipeline()
+	delCmd := pipe.Del(ctx, r.key(key))
+	if indexKey != "" {
+		pipe.SRem(ctx, r.idxKey(indexKey), key)
+		pipe.Del(ctx, r.metaKey(key))
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return false
+	}
+	return delCmd.Val() > 0
 }
 
 func (r *redisRawIndexedCache) RemoveByIndex(indexKey string) []string {
@@ -71,11 +96,14 @@ func (r *redisRawIndexedCache) RemoveByIndex(indexKey string) []string {
 		return nil
 	}
 	keys := make([]string, len(members))
+	metaKeys := make([]string, len(members))
 	for i, m := range members {
 		keys[i] = r.key(m)
+		metaKeys[i] = r.metaKey(m)
 	}
 	pipe := r.client.Pipeline()
 	pipe.Del(ctx, keys...)
+	pipe.Del(ctx, metaKeys...)
 	pipe.Del(ctx, r.idxKey(indexKey))
 	_, _ = pipe.Exec(ctx)
 	return members
