@@ -199,6 +199,106 @@ func TestUpstreamHTTP500MarksUnavailable(t *testing.T) {
 	}
 }
 
+// TestUpstreamHTTP4xxDoesNotTripBreaker verifies that a 404 (or any other 4xx)
+// from an upstream — which is a legitimate per-request answer like "user not
+// found", not an upstream health signal — does NOT mark the upstream as
+// unavailable. Only 5xx and 429 (and transport errors) should trip the breaker.
+func TestUpstreamHTTP4xxDoesNotTripBreaker(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "not found", http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	cfg := &util.UpstreamConfig{
+		Services:        []string{"upstream"},
+		PoolSize:        10,
+		RetryInterval:   100,
+		RecoveryTimeout: 60000,
+	}
+	upstreams := []*util.UpstreamServiceConfig{
+		{
+			Id:              "upstream",
+			ProfileURL:      server.URL + "/profile/{uuid}",
+			LookupByNameURL: server.URL + "/byname/{username}",
+			LookupByUUIDURL: server.URL + "/byuuid/{uuid}",
+			BulkLookupURL:   server.URL + "/bulk",
+			JoinURL:         server.URL + "/join",
+			HasJoinedURL:    server.URL + "/hasJoined",
+			PublicKeysURL:   server.URL + "/publickeys",
+			Timeout:         5000,
+			Proxy:           "",
+		},
+	}
+
+	svc, err := NewUpstreamService(cfg, upstreams)
+	if err != nil {
+		t.Fatalf("NewUpstreamService: %v", err)
+	}
+
+	ctx := context.Background()
+	_, _ = svc.LookupProfile(ctx, "00000000-0000-0000-0000-000000000000", false)
+
+	statuses := svc.GetUpstreamStatus()
+	info, ok := statuses["upstream"]
+	if !ok {
+		t.Fatalf("expected upstream in status map, got %v", statuses)
+	}
+
+	if info.Status != string(StatusAvailable) {
+		t.Errorf("upstream status = %q, want %q (HTTP 404 must NOT trip the breaker; it's a legitimate per-request answer)",
+			info.Status, StatusAvailable)
+	}
+	if info.TotalRequests == 0 {
+		t.Errorf("TotalRequests = 0, want > 0 (the request attempt should be recorded)")
+	}
+	if info.SuccessCount != 0 {
+		t.Errorf("SuccessCount = %d, want 0 (HTTP 404 is not a success)", info.SuccessCount)
+	}
+}
+
+// TestUpstreamHTTP429TripsBreaker verifies that 429 (rate-limited) IS treated
+// as a health signal and does trip the breaker (along with 5xx).
+func TestUpstreamHTTP429TripsBreaker(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "too many", http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+
+	cfg := &util.UpstreamConfig{
+		Services:        []string{"upstream"},
+		PoolSize:        10,
+		RetryInterval:   100,
+		RecoveryTimeout: 60000,
+	}
+	upstreams := []*util.UpstreamServiceConfig{
+		{
+			Id:              "upstream",
+			ProfileURL:      server.URL + "/profile/{uuid}",
+			LookupByNameURL: server.URL + "/byname/{username}",
+			LookupByUUIDURL: server.URL + "/byuuid/{uuid}",
+			BulkLookupURL:   server.URL + "/bulk",
+			JoinURL:         server.URL + "/join",
+			HasJoinedURL:    server.URL + "/hasJoined",
+			PublicKeysURL:   server.URL + "/publickeys",
+			Timeout:         5000,
+			Proxy:           "",
+		},
+	}
+
+	svc, err := NewUpstreamService(cfg, upstreams)
+	if err != nil {
+		t.Fatalf("NewUpstreamService: %v", err)
+	}
+
+	_, _ = svc.LookupProfile(context.Background(), "00000000-0000-0000-0000-000000000000", false)
+
+	info := svc.GetUpstreamStatus()["upstream"]
+	if info.Status != string(StatusUnavailable) {
+		t.Errorf("upstream status = %q, want %q (HTTP 429 should trip the breaker)",
+			info.Status, StatusUnavailable)
+	}
+}
+
 // TestHasJoined_EscapesQueryParams verifies that HasJoined properly URL-escapes
 // the username, serverId and ip query parameters so that crafted profile names
 // (containing '&', '=', etc.) cannot inject or override query parameters on the

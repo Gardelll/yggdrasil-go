@@ -369,6 +369,14 @@ func (u *upstreamService) markUpstreamUnavailable(upstreamID string, err error) 
 	log.Printf("Upstream %s marked as unavailable: %v (failure count: %d)", upstreamID, err, state.FailCnt)
 }
 
+// isUpstreamHealthError reports whether an HTTP status code signals a problem
+// with the upstream itself (and should trip the circuit breaker), as opposed
+// to a legitimate per-request answer like 404 "not found" or 401 "bad token".
+// Only 5xx and 429 (rate-limited) count as health signals.
+func isUpstreamHealthError(statusCode int) bool {
+	return statusCode >= 500 || statusCode == http.StatusTooManyRequests
+}
+
 // markUpstreamAvailable marks an upstream as available (after successful recovery)
 func (u *upstreamService) markUpstreamAvailable(upstreamID string) {
 	state, exists := u.upstreams[upstreamID]
@@ -533,18 +541,23 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 					// Mark as available (in case it was recovered)
 					u.markUpstreamAvailable(state.ID)
 				} else {
-					// Non-2xx (and not a treat-as-success 204) — record as failure
-					// so the circuit breaker can eventually trip.
+					// Non-2xx (and not a treat-as-success 204) — record the
+					// attempt but only trip the breaker for responses that
+					// signal upstream health problems. 4xx like 404 is a
+					// legitimate per-request answer ("no such user/session")
+					// and must not disable the upstream for RecoveryTimeout.
 					state.mu.Lock()
 					state.TotalRequests++
 					state.TotalDuration += duration
 					state.mu.Unlock()
 
-					failErr := resp.Error
-					if failErr == nil {
-						failErr = fmt.Errorf("upstream HTTP %d", resp.StatusCode)
+					if isUpstreamHealthError(resp.StatusCode) {
+						failErr := resp.Error
+						if failErr == nil {
+							failErr = fmt.Errorf("upstream HTTP %d", resp.StatusCode)
+						}
+						u.markUpstreamUnavailable(state.ID, failErr)
 					}
-					u.markUpstreamUnavailable(state.ID, failErr)
 				}
 			}
 
