@@ -480,6 +480,36 @@ func TestLoginAllowsLegitimateAttemptFromFreshIP(t *testing.T) {
 	}
 }
 
+// TestSendEmailDoesNotPoisonLoginIPLimiter is a regression test for a key
+// collision between the email-send IP limiter and the login IP limiter:
+// both used to be stored under "ip:<addr>" in the same LRU cache, but with
+// very different rps/burst configurations (email: 0.02/1, login: 0.5/10).
+// Because the limiter is created by the first caller and reused thereafter,
+// a single SendEmail (e.g. during Register) would seed the limiter at
+// burst=1, then immediately exhaust it — leaving the next legitimate login
+// from the same IP throttled to 429.
+//
+// The fix is to namespace the email-rate keys distinctly so the two
+// limiters never collide.
+func TestSendEmailDoesNotPoisonLoginIPLimiter(t *testing.T) {
+	userService := newLoginTestService(t).(*userServiceImpl)
+	const ip = "10.3.0.1"
+
+	// Simulate SendEmail's IP-level rate-limit check. With SMTP disabled in
+	// the helper above this is the same code path Register would invoke
+	// when SMTP is enabled. After this call the strict email limiter has
+	// already consumed its only token.
+	if !userService.allowEmail("ip:" + ip) {
+		t.Fatalf("allowEmail first call should be allowed for a fresh IP")
+	}
+
+	// A subsequent Login from the same IP must NOT be throttled: the login
+	// IP limiter has burst=10 and this is the very first login attempt.
+	if !userService.allowIP(ip) {
+		t.Fatalf("allowIP after allowEmail must not be throttled: the email-send and login IP limiters must not share a key")
+	}
+}
+
 // TestGenerateOneKeyPairSuccess verifies that the extracted helper produces a
 // non-empty PEM-encoded RSA key pair on the happy path.
 func TestGenerateOneKeyPairSuccess(t *testing.T) {

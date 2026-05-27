@@ -26,6 +26,10 @@ type RegToken struct {
 	CreatedAt   int64  `json:"created_at"`
 	AccessToken string `json:"access_token"`
 	Email       string `json:"email"`
+	// Type 标识此令牌的用途（service.RegTokenType 的整数值），由签发方写入、
+	// 由 VerifyToken(expected) 校验，防止 register 与 reset 令牌互换使用。
+	// 0 = RegisterToken（兼容旧缓存里没有该字段的旧令牌）。
+	Type uint `json:"type"`
 }
 
 func NewRegToken(email string) (this RegToken) {

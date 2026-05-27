@@ -35,7 +35,10 @@ const regTokenTTL = 10 * time.Minute
 
 type RegTokenService interface {
 	SendTokenEmail(tokenType RegTokenType, email string) error
-	VerifyToken(accessToken string) (string, error)
+	// VerifyToken 校验访问令牌是否存在、未过期，且其用途（type）与调用方
+	// 期望的 expected 一致；一致才会从缓存中移除并返回令牌绑定的邮箱。
+	// expected 用于阻止 register/reset 令牌被混用。
+	VerifyToken(accessToken string, expected RegTokenType) (string, error)
 	IsSmtpEnabled() bool
 }
 
@@ -110,6 +113,7 @@ func (r *regTokenServiceImpl) SendTokenEmail(tokenType RegTokenType, email strin
 	}
 
 	token := model.NewRegToken(email)
+	token.Type = uint(tokenType)
 	_ = r.tokenCache.Set(token.AccessToken, token, regTokenTTL)
 
 	var subject, body string
@@ -140,8 +144,26 @@ func (r *regTokenServiceImpl) SendTokenEmail(tokenType RegTokenType, email strin
 	}
 	message.Subject(subject)
 	message.SetBodyString(mail.TypeTextHTML, body)
-	client, err := mail.NewClient(r.smtpServer, mail.WithPort(r.smtpPort), mail.WithSMTPAuth(mail.SMTPAuthPlain),
-		mail.WithUsername(r.smtpUser), mail.WithPassword(r.smtpPassword))
+
+	// 根据是否配置了凭据来决定 AUTH / TLS 策略：
+	//   - 有凭据 ⇒ 启用 SMTPAuthPlain，并保留 go-mail 默认的 TLSMandatory，
+	//     这样在网络上发送的口令永远受 STARTTLS（或显式 SSL）保护；
+	//   - 无凭据 ⇒ 不启用 AUTH，TLS 放宽为 Opportunistic：在面向纯文本本地
+	//     中继 / 内网 mailpit 等场景里能正常投递，且没有口令需要保护。
+	// 修复前两者都被强制启用，造成只要服务器没通告 AUTH 或 STARTTLS，
+	// 邮件就永远发不出去 —— Register 又会静默吞掉这个错误，把用户卡在
+	// EmailVerified=false。
+	opts := []mail.Option{mail.WithPort(r.smtpPort)}
+	if r.smtpUser != "" || r.smtpPassword != "" {
+		opts = append(opts,
+			mail.WithSMTPAuth(mail.SMTPAuthPlain),
+			mail.WithUsername(r.smtpUser),
+			mail.WithPassword(r.smtpPassword),
+		)
+	} else {
+		opts = append(opts, mail.WithTLSPolicy(mail.TLSOpportunistic))
+	}
+	client, err := mail.NewClient(r.smtpServer, opts...)
 	if err != nil {
 		return fmt.Errorf("failed to create mail client: %s", err)
 	}
@@ -154,18 +176,25 @@ func (r *regTokenServiceImpl) SendTokenEmail(tokenType RegTokenType, email strin
 	return nil
 }
 
-func (r *regTokenServiceImpl) VerifyToken(accessToken string) (string, error) {
+func (r *regTokenServiceImpl) VerifyToken(accessToken string, expected RegTokenType) (string, error) {
 	regToken, ok := r.tokenCache.Get(accessToken)
 	if !ok {
 		return "", util.NewIllegalArgumentError(util.MessageInvalidToken)
 	}
 
-	if regToken.IsValid() {
-		r.tokenCache.Remove(accessToken)
-		return regToken.Email, nil
+	if !regToken.IsValid() {
+		return "", util.NewIllegalArgumentError("wrong access token or email")
 	}
 
-	return "", util.NewIllegalArgumentError("wrong access token or email")
+	// 校验令牌用途与调用方期望一致；不匹配时拒绝且**不**消费令牌，
+	// 这样攻击者无法用一个误投递的 register token 把合法用户的 reset
+	// 流程也一并废掉。
+	if RegTokenType(regToken.Type) != expected {
+		return "", util.NewIllegalArgumentError(util.MessageInvalidToken)
+	}
+
+	r.tokenCache.Remove(accessToken)
+	return regToken.Email, nil
 }
 
 func (r *regTokenServiceImpl) IsSmtpEnabled() bool {

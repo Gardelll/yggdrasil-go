@@ -18,12 +18,122 @@
 package service
 
 import (
+	"bufio"
+	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"yggdrasil-go/cache"
 	"yggdrasil-go/model"
 )
+
+// startFakeSMTPServer 启动一个最小化的、不支持 AUTH/STARTTLS 的 SMTP 服务器，
+// 用于覆盖 reg_token_service 与本地纯文本中继互操作的回归测试。
+//
+// 它只实现 EHLO/MAIL/RCPT/DATA/QUIT，宣告的扩展里 *不* 包含 AUTH 与 STARTTLS。
+// 调用方传入的 received 切片会在每收到一封完整邮件的 DATA 后追加邮件正文。
+//
+// 返回 (addr, port, stopFn)。stopFn 安全可多次调用。
+func startFakeSMTPServer(t *testing.T, received *[]string, mu *sync.Mutex) (string, int, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	host, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("split: %v", err)
+	}
+	var portNum int
+	for _, c := range port {
+		portNum = portNum*10 + int(c-'0')
+	}
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				defer c.Close()
+				r := bufio.NewReader(c)
+				w := bufio.NewWriter(c)
+				write := func(s string) {
+					_, _ = w.WriteString(s + "\r\n")
+					_ = w.Flush()
+				}
+				write("220 fake-smtp ESMTP")
+				var inData bool
+				var dataBuf strings.Builder
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					line = strings.TrimRight(line, "\r\n")
+					if inData {
+						if line == "." {
+							inData = false
+							mu.Lock()
+							*received = append(*received, dataBuf.String())
+							mu.Unlock()
+							dataBuf.Reset()
+							write("250 2.0.0 OK")
+							continue
+						}
+						dataBuf.WriteString(line)
+						dataBuf.WriteString("\n")
+						continue
+					}
+					cmd := strings.ToUpper(strings.SplitN(line, " ", 2)[0])
+					switch cmd {
+					case "EHLO", "HELO":
+						// 故意不通告 AUTH / STARTTLS — 这就是"本地中继"的形态。
+						write("250-fake-smtp")
+						write("250-PIPELINING")
+						write("250 8BITMIME")
+					case "MAIL":
+						write("250 2.1.0 Sender OK")
+					case "RCPT":
+						write("250 2.1.5 Recipient OK")
+					case "DATA":
+						write("354 End data with <CR><LF>.<CR><LF>")
+						inData = true
+					case "QUIT":
+						write("221 2.0.0 Bye")
+						return
+					case "NOOP":
+						write("250 2.0.0 OK")
+					case "RSET":
+						write("250 2.0.0 OK")
+					default:
+						write("502 5.5.2 command not implemented")
+					}
+				}
+			}(conn)
+		}
+	}()
+	stop := func() {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		close(done)
+		_ = ln.Close()
+		wg.Wait()
+	}
+	_ = host
+	return "127.0.0.1", portNum, stop
+}
 
 func TestRemoveHtmlComments(t *testing.T) {
 	tests := []struct {
@@ -120,6 +230,90 @@ func TestRegTokenCacheRespectsTTL(t *testing.T) {
 	if _, ok := c.Get("no-ttl"); !ok {
 		t.Fatal("MemoryCache TTL=0 contract changed: entry should live forever; "+
 			"if this assertion fails, regTokenTTL no longer needs to be >0")
+	}
+}
+
+// TestVerifyTokenRejectsCrossTypeUse covers a confused-deputy bug where the
+// same opaque token issued for, say, RegisterToken could be passed to the
+// password-reset endpoint (or vice versa). Both paths call VerifyToken with
+// only the access token, and prior to the fix the service stored no type
+// information on the cached entry, so any in-cache token was considered
+// valid for any operation.
+func TestVerifyTokenRejectsCrossTypeUse(t *testing.T) {
+	tokenCache := cache.NewCache[model.RegToken](nil, "reg_token_test", 1024)
+	svc := NewRegTokenService(tokenCache, &SmtpConfig{Enabled: false})
+
+	// Mint a register-type token directly into the cache (mimicking what
+	// SendTokenEmail does internally, without going through SMTP).
+	token := model.NewRegToken("alice@example.com")
+	token.Type = uint(RegisterToken)
+	if err := tokenCache.Set(token.AccessToken, token, regTokenTTL); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+
+	// Verifying with the matching type must succeed.
+	if email, err := svc.VerifyToken(token.AccessToken, RegisterToken); err != nil {
+		t.Fatalf("expected register-token verification to succeed, got err=%v", err)
+	} else if email != "alice@example.com" {
+		t.Fatalf("expected email alice@example.com, got %q", email)
+	}
+
+	// Re-mint a register token (the prior call consumed the first one).
+	token2 := model.NewRegToken("alice@example.com")
+	token2.Type = uint(RegisterToken)
+	if err := tokenCache.Set(token2.AccessToken, token2, regTokenTTL); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+
+	// Verifying with the wrong type must fail without consuming the token.
+	if _, err := svc.VerifyToken(token2.AccessToken, ResetPasswordToken); err == nil {
+		t.Fatal("expected register token to be rejected when verified as reset token, got nil error")
+	}
+}
+
+// TestSendTokenEmailWorksAgainstNoAuthSMTPServer 覆盖一个真实世界的常见配置：
+// SMTP 服务器在 localhost / 内部网络上以纯文本运行，既不支持 AUTH 也不支持
+// STARTTLS（小型自托管 / Docker mailpit 等都是这种形态）。修复前，无论用户
+// 是否在 config 里配置了凭据，reg_token_service 都会硬编码
+// WithSMTPAuth(SMTPAuthPlain)，于是 go-mail 在 EHLO 后发现服务器没有通告
+// AUTH 扩展，直接返回 "server does not support SMTP AUTH"，邮件永远发不出去；
+// Register 也会因为 SendEmail 的错误被静默吞掉而保持 EmailVerified=false。
+//
+// 修复后：smtp_user 为空时不再启用 AUTH，且 TLS 策略放宽为 opportunistic，
+// 这样在不需要保护凭据的场景里能与纯文本中继互通。
+func TestSendTokenEmailWorksAgainstNoAuthSMTPServer(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		received []string
+	)
+	addr, port, stop := startFakeSMTPServer(t, &received, &mu)
+	defer stop()
+
+	tokenCache := cache.NewCache[model.RegToken](nil, "reg_token_test", 1024)
+	svc := NewRegTokenService(tokenCache, &SmtpConfig{
+		Enabled:               true,
+		SmtpServer:            addr,
+		SmtpPort:              port,
+		SmtpSsl:               false,
+		SmtpUser:              "", // 关键：空凭据 → 不应启用 AUTH
+		SmtpPassword:          "",
+		EmailFrom:             "noreply@example.com",
+		TitlePrefix:           "[Test]",
+		RegisterTemplate:      `TOKEN={{.AccessToken}}`,
+		ResetPasswordTemplate: `RESET={{.AccessToken}}`,
+	})
+
+	if err := svc.SendTokenEmail(RegisterToken, "alice@example.com"); err != nil {
+		t.Fatalf("expected SendTokenEmail to succeed against a no-AUTH SMTP server, got %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) == 0 {
+		t.Fatal("fake SMTP server did not receive any message")
+	}
+	if !strings.Contains(received[0], "TOKEN=") {
+		t.Errorf("delivered message missing TOKEN= line, got: %q", received[0])
 	}
 }
 

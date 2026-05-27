@@ -462,7 +462,7 @@ func (u *userServiceImpl) SendEmail(email string, tokenType RegTokenType, ip str
 }
 
 func (u *userServiceImpl) VerifyEmail(accessToken string) error {
-	email, err := u.regTokenService.VerifyToken(accessToken)
+	email, err := u.regTokenService.VerifyToken(accessToken, RegisterToken)
 	if err != nil {
 		return err
 	}
@@ -488,7 +488,7 @@ func (u *userServiceImpl) ResetPassword(email string, password string, accessTok
 	if err != nil {
 		return util.NewIllegalArgumentError("user not found")
 	}
-	tokenEmail, err := u.regTokenService.VerifyToken(accessToken)
+	tokenEmail, err := u.regTokenService.VerifyToken(accessToken, ResetPasswordToken)
 	if err != nil {
 		return err
 	}
@@ -543,9 +543,13 @@ func (u *userServiceImpl) allowIP(ip string) bool {
 }
 
 func (u *userServiceImpl) allowEmail(key string) bool {
-	// `key` already carries its own "ip:" / "email:" prefix from the caller
-	// (see SendEmail), so it does not need an additional namespace.
-	return u.allow(key, 0.02, 1)
+	// Prefix with "email_send:" so the email-send rate limiter never shares
+	// a cache entry with the login limiters keyed on "ip:" / "user:". The
+	// limiter is created lazily by the first caller, so a shared key would
+	// freeze in whichever (rps, burst) ran first — typically the strict
+	// email config (burst=1) — and lock out the next legitimate login from
+	// the same IP.
+	return u.allow("email_send:"+key, 0.02, 1)
 }
 
 func (u *userServiceImpl) getProfileKey(profileId uuid.UUID) (*ProfileKeyPair, error) {
