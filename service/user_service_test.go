@@ -439,27 +439,33 @@ func TestLoginIPRateLimitBlocksUsernameRotation(t *testing.T) {
 
 // TestLoginPerUsernameFirstAttemptCountsTowardsBurst ensures that the first
 // login attempt for a given username actually consumes a token from the
-// rate-limiter, instead of being granted for free. Otherwise burst+1 attempts
-// are allowed before the first throttling kicks in.
+// rate-limiter, instead of being granted for free. The per-username limiter
+// uses burst=3. With the fix, the 4th attempt must be throttled (1+1+1 fill
+// the bucket, 4th finds it empty). Pre-fix the first attempt was free, so
+// 4 attempts all succeeded and only the 5th was throttled — a loop of 5
+// would pass under both behaviours. We loop exactly 4 attempts to make the
+// bug observable: pre-fix sees 0 throttles, fixed sees the 4th throttled.
 func TestLoginPerUsernameFirstAttemptCountsTowardsBurst(t *testing.T) {
 	userService := newLoginTestService(t)
 
 	// Use a different IP per attempt so the IP-level limiter (with a higher
 	// burst) cannot mask the per-username limiter behaviour we're testing.
 	const username = "victim@test.com"
-	throttled := false
-	// allowUser uses burst=3, so within 5 attempts we must see at least one
-	// throttling response if the first attempt correctly consumed a token.
-	for i := 0; i < 5; i++ {
+	const attempts = 4 // = burst+1; if first-attempt is free we never throttle here
+	throttledOn := 0
+	for i := 0; i < attempts; i++ {
 		ip := fmt.Sprintf("10.1.0.%d", i+1)
 		_, err := userService.Login(username, "wrong", nil, false, ip)
 		if isTooManyRequests(err) {
-			throttled = true
+			throttledOn = i + 1
 			break
 		}
 	}
-	if !throttled {
-		t.Fatalf("Expected per-username rate limiter to throttle within 5 attempts, but none were throttled (first-attempt-free bug)")
+	if throttledOn == 0 {
+		t.Fatalf("Expected per-username rate limiter to throttle within %d attempts, but none were throttled (first-attempt-free bug regressed)", attempts)
+	}
+	if throttledOn != 4 {
+		t.Fatalf("Expected throttling on attempt #4 (burst=3 + first attempt consumed), got throttle on attempt #%d", throttledOn)
 	}
 }
 
