@@ -20,11 +20,19 @@ package router
 import (
 	"encoding/base64"
 	"encoding/pem"
-	"github.com/gin-gonic/gin"
 	"net/http"
+	"sync"
+	"time"
+
+	"github.com/gin-gonic/gin"
 	"yggdrasil-go/dto"
 	"yggdrasil-go/service"
 )
+
+// publicKeysCacheTTL bounds how long a cached PublicKeys response is reused
+// before the handler refreshes it from upstream. This lets the server pick up
+// upstream key rotations / recoveries without a restart.
+const publicKeysCacheTTL = 5 * time.Minute
 
 type HomeRouter interface {
 	Home(c *gin.Context)
@@ -34,8 +42,13 @@ type HomeRouter interface {
 type homeRouterImpl struct {
 	serverMeta      dto.ServerMeta
 	myPubKey        dto.KeyPair
-	cachedPubKey    *dto.PublicKeys
 	upstreamService service.IUpstreamService // Upstream authentication service (optional)
+
+	// cacheMu guards cachedPubKey / cachedAt. Concurrent /publickeys requests
+	// would otherwise race on these fields.
+	cacheMu      sync.RWMutex
+	cachedPubKey *dto.PublicKeys
+	cachedAt     time.Time
 }
 
 func NewHomeRouter(meta *dto.ServerMeta, upstreamService service.IUpstreamService) HomeRouter {
@@ -53,17 +66,47 @@ func (h *homeRouterImpl) Home(c *gin.Context) {
 	c.JSON(http.StatusOK, h.serverMeta)
 }
 
+// loadCached returns the cached PublicKeys if it exists and is still fresh.
+func (h *homeRouterImpl) loadCached() *dto.PublicKeys {
+	h.cacheMu.RLock()
+	defer h.cacheMu.RUnlock()
+	if h.cachedPubKey == nil {
+		return nil
+	}
+	if time.Since(h.cachedAt) > publicKeysCacheTTL {
+		return nil
+	}
+	return h.cachedPubKey
+}
+
+// storeCached records a fresh PublicKeys snapshot. Callers MUST only invoke
+// this with a result they consider authoritative (upstream success, or no
+// upstream configured) — never with a degraded "local key only" fallback that
+// was produced because upstream failed transiently.
+func (h *homeRouterImpl) storeCached(pk *dto.PublicKeys) {
+	h.cacheMu.Lock()
+	h.cachedPubKey = pk
+	h.cachedAt = time.Now()
+	h.cacheMu.Unlock()
+}
+
 func (h *homeRouterImpl) PublicKeys(c *gin.Context) {
-	if h.cachedPubKey != nil {
-		c.JSON(http.StatusOK, h.cachedPubKey)
+	if cached := h.loadCached(); cached != nil {
+		c.JSON(http.StatusOK, cached)
 		return
 	}
+
 	publicKeys := dto.PublicKeys{}
+	upstreamOK := true // true when there's nothing upstream to fail, or upstream succeeded
 
 	// Use upstream service if configured (tasks.md T018)
 	if h.upstreamService != nil {
 		upstreamKeys, err := h.upstreamService.GetPublicKeys(c.Request.Context())
-		if err == nil && upstreamKeys != nil {
+		if err != nil || upstreamKeys == nil {
+			// Upstream transiently failed — serve the local key but do NOT
+			// poison the cache with a degraded snapshot.
+			upstreamOK = false
+		} else {
 			// Convert upstream public keys to our format (structure now matches directly)
 			for _, key := range upstreamKeys.ProfilePropertyKeys {
 				publicKeys.ProfilePropertyKeys = append(publicKeys.ProfilePropertyKeys, dto.KeyPair{
@@ -81,6 +124,12 @@ func (h *homeRouterImpl) PublicKeys(c *gin.Context) {
 	// Always include our own public key
 	publicKeys.ProfilePropertyKeys = append(publicKeys.ProfilePropertyKeys, h.myPubKey)
 	publicKeys.PlayerCertificateKeys = append(publicKeys.PlayerCertificateKeys, h.myPubKey)
+
 	c.JSON(http.StatusOK, publicKeys)
-	h.cachedPubKey = &publicKeys
+
+	// Cache only authoritative results so a transient upstream blip can't
+	// pin the server into degraded mode until restart.
+	if upstreamOK {
+		h.storeCached(&publicKeys)
+	}
 }

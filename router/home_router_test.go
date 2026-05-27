@@ -1,0 +1,215 @@
+/*
+ * Copyright (C) 2022-2025. Gardel <gardel741@outlook.com> and contributors
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+package router
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"yggdrasil-go/dto"
+	"yggdrasil-go/service"
+)
+
+// fakeUpstreamService is a minimal IUpstreamService stub used by these tests.
+// Only GetPublicKeys is exercised; the other methods are no-ops.
+type fakeUpstreamService struct {
+	mu              sync.Mutex
+	callCount       int32
+	failFirstN      int32 // number of leading calls that return an error
+	publicKeysResp  *dto.PublicKeysResponse
+	publicKeysErr   error
+	delayPerCall    time.Duration
+}
+
+func (f *fakeUpstreamService) LookupProfile(ctx context.Context, profileID string, unsigned bool) (*dto.UpstreamProfileResponse, error) {
+	return nil, nil
+}
+func (f *fakeUpstreamService) LookupByName(ctx context.Context, username string) (*dto.UpstreamProfileResponse, error) {
+	return nil, nil
+}
+func (f *fakeUpstreamService) LookupByUUID(ctx context.Context, uuid string) (*dto.UpstreamProfileResponse, error) {
+	return nil, nil
+}
+func (f *fakeUpstreamService) LookupBulkProfiles(ctx context.Context, usernames []string) ([]*dto.ProfileResponse, error) {
+	return nil, nil
+}
+func (f *fakeUpstreamService) VerifySession(ctx context.Context, accessToken, selectedProfile, serverId string) error {
+	return nil
+}
+func (f *fakeUpstreamService) HasJoined(ctx context.Context, username, serverId string, ipAddress *string) (*dto.JoinedResponse, error) {
+	return nil, nil
+}
+func (f *fakeUpstreamService) GetUpstreamStatus() map[string]*service.UpstreamStatusInfo {
+	return nil
+}
+
+func (f *fakeUpstreamService) GetPublicKeys(ctx context.Context) (*dto.PublicKeysResponse, error) {
+	n := atomic.AddInt32(&f.callCount, 1)
+	if f.delayPerCall > 0 {
+		time.Sleep(f.delayPerCall)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if n <= f.failFirstN {
+		if f.publicKeysErr != nil {
+			return nil, f.publicKeysErr
+		}
+		return nil, errors.New("transient upstream failure")
+	}
+	return f.publicKeysResp, nil
+}
+
+func (f *fakeUpstreamService) Calls() int32 {
+	return atomic.LoadInt32(&f.callCount)
+}
+
+// validMeta returns a server meta with a PEM-encoded "public key" suitable for
+// constructing the home router. The PEM body content is irrelevant for these
+// tests because we exercise the upstream path, not the local key value.
+func validMeta() *dto.ServerMeta {
+	return &dto.ServerMeta{
+		SignaturePublickey: "-----BEGIN PUBLIC KEY-----\nQUFBQQ==\n-----END PUBLIC KEY-----\n",
+	}
+}
+
+func newRecorderCtx() (*httptest.ResponseRecorder, *gin.Context) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	req, _ := http.NewRequestWithContext(context.Background(), "GET", "/publickeys", nil)
+	c.Request = req
+	return w, c
+}
+
+// TestPublicKeys_DoesNotCacheUpstreamFailure verifies that when the upstream
+// fails on the first call but succeeds on the second, the handler retries
+// upstream rather than serving a stale "local-only" cached response.
+func TestPublicKeys_DoesNotCacheUpstreamFailure(t *testing.T) {
+	fake := &fakeUpstreamService{
+		failFirstN: 1,
+		publicKeysResp: &dto.PublicKeysResponse{
+			ProfilePropertyKeys: []dto.PublicKeyItem{
+				{PublicKey: "UPSTREAM-PROFILE-KEY"},
+			},
+			PlayerCertificateKeys: []dto.PublicKeyItem{
+				{PublicKey: "UPSTREAM-PLAYER-KEY"},
+			},
+		},
+	}
+
+	h := NewHomeRouter(validMeta(), fake)
+
+	// First call: upstream fails. The handler should still return our local key
+	// but must NOT permanently cache this degraded response.
+	w1, c1 := newRecorderCtx()
+	h.PublicKeys(c1)
+	if w1.Code != http.StatusOK {
+		t.Fatalf("first call status = %d, want 200", w1.Code)
+	}
+
+	// Second call: upstream now succeeds. The handler MUST retry upstream and
+	// include UPSTREAM-PROFILE-KEY in the response.
+	w2, c2 := newRecorderCtx()
+	h.PublicKeys(c2)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("second call status = %d, want 200", w2.Code)
+	}
+
+	var body dto.PublicKeys
+	if err := json.Unmarshal(w2.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode second response: %v", err)
+	}
+
+	found := false
+	for _, k := range body.ProfilePropertyKeys {
+		if k.PublicKey == "UPSTREAM-PROFILE-KEY" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("second response missing upstream key, got %+v", body)
+	}
+
+	if got := fake.Calls(); got < 2 {
+		t.Fatalf("expected at least 2 upstream calls, got %d (handler cached the failed response)", got)
+	}
+}
+
+// TestPublicKeys_CachesUpstreamSuccess verifies that a successful upstream
+// response is cached (no duplicate upstream call on the immediately
+// following request).
+func TestPublicKeys_CachesUpstreamSuccess(t *testing.T) {
+	fake := &fakeUpstreamService{
+		publicKeysResp: &dto.PublicKeysResponse{
+			ProfilePropertyKeys: []dto.PublicKeyItem{
+				{PublicKey: "UPSTREAM-PROFILE-KEY"},
+			},
+		},
+	}
+	h := NewHomeRouter(validMeta(), fake)
+
+	for i := 0; i < 3; i++ {
+		w, c := newRecorderCtx()
+		h.PublicKeys(c)
+		if w.Code != http.StatusOK {
+			t.Fatalf("call %d status = %d", i, w.Code)
+		}
+	}
+	if got := fake.Calls(); got != 1 {
+		t.Fatalf("expected exactly 1 upstream call (cached), got %d", got)
+	}
+}
+
+// TestPublicKeys_ConcurrentNoRace exercises the handler from multiple
+// goroutines. Combined with `go test -race`, this catches the unsynchronized
+// access to cachedPubKey.
+func TestPublicKeys_ConcurrentNoRace(t *testing.T) {
+	fake := &fakeUpstreamService{
+		publicKeysResp: &dto.PublicKeysResponse{
+			ProfilePropertyKeys: []dto.PublicKeyItem{
+				{PublicKey: "UPSTREAM-PROFILE-KEY"},
+			},
+		},
+		delayPerCall: 5 * time.Millisecond,
+	}
+	h := NewHomeRouter(validMeta(), fake)
+
+	const goroutines = 16
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for i := 0; i < goroutines; i++ {
+		go func() {
+			defer wg.Done()
+			w, c := newRecorderCtx()
+			h.PublicKeys(c)
+			if w.Code != http.StatusOK {
+				t.Errorf("status = %d", w.Code)
+			}
+		}()
+	}
+	wg.Wait()
+}
