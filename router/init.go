@@ -66,7 +66,7 @@ func InitRouters(router *gin.Engine, db *gorm.DB, meta *dto.ServerMeta, smtpCfg 
 		authserver.POST("/invalidate", userRouter.Invalidate)
 		authserver.POST("/signout", userRouter.Signout)
 		authserver.POST("/sendEmail", userRouter.SendEmail)
-		authserver.GET("/verifyEmail", userRouter.VerifyEmail)
+		authserver.POST("/verifyEmail", userRouter.VerifyEmail)
 		authserver.POST("/resetPassword", userRouter.ResetPassword)
 	}
 	router.GET("/users/profiles/minecraft/:username", userRouter.UsernameToUUID)

@@ -34,7 +34,7 @@ export default function Home() {
 
     if (params.has('emailVerifyToken')) {
       const token = params.get('emailVerifyToken')
-      axios.get('/authserver/verifyEmail', { params: { access_token: token } })
+      axios.post('/authserver/verifyEmail', { accessToken: token })
         .then(() => {
           toast.success('邮箱验证通过')
         })

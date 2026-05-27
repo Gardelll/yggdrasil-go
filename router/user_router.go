@@ -303,13 +303,12 @@ func (u *userRouterImpl) SendEmail(c *gin.Context) {
 }
 
 func (u *userRouterImpl) VerifyEmail(c *gin.Context) {
-	token, ok := c.GetQuery("access_token")
-	if !ok {
-		c.AbortWithStatusJSON(http.StatusBadRequest, util.NewIllegalArgumentError("access_token is required"))
+	var request dto.InvalidateRequest
+	if err := c.ShouldBindJSON(&request); err != nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, util.NewIllegalArgumentError(err.Error()))
 		return
 	}
-	err := u.userService.VerifyEmail(token)
-	if err != nil {
+	if err := u.userService.VerifyEmail(request.AccessToken); err != nil {
 		util.HandleError(c, err)
 		return
 	}
