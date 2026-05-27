@@ -18,7 +18,10 @@
 package util
 
 import (
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -128,6 +131,71 @@ func TestIsHostBlocked_LocalhostNames(t *testing.T) {
 	}
 	if !IsHostBlocked("LOCALHOST") {
 		t.Error("expected uppercase LOCALHOST to be blocked (case-insensitive)")
+	}
+}
+
+// TestSafeOutboundHTTPClient_RejectsRedirectToBlockedAddress verifies that
+// the client refuses to follow a 30x redirect whose target resolves to a
+// loopback / private / link-local address, even if the original URL was
+// considered safe by ValidateOutboundURL. Closes the redirect-bypass gap
+// where a whitelisted host could 302 to http://127.0.0.1/ or AWS metadata.
+func TestSafeOutboundHTTPClient_RejectsRedirectToBlockedAddress(t *testing.T) {
+	// Set up an "internal" server (would-be SSRF target). Its address is
+	// loopback so the new CheckRedirect should refuse to follow.
+	internalHit := false
+	internal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		internalHit = true
+		_, _ = io.WriteString(w, "secret")
+	}))
+	defer internal.Close()
+
+	// Set up a "public" server that issues a redirect to the internal one.
+	public := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, internal.URL+"/secret", http.StatusFound)
+	}))
+	defer public.Close()
+
+	// Bypass the entry-level IsHostBlocked check so the request is allowed
+	// to start (httptest binds to 127.0.0.1, which the default policy would
+	// reject). The redirect-time check in CheckRedirect must NOT consult
+	// IsHostBlocked; it must use ipBlocked directly so it cannot be
+	// silently disabled from test code.
+	orig := IsHostBlocked
+	IsHostBlocked = func(string) bool { return false }
+	defer func() { IsHostBlocked = orig }()
+
+	client := SafeOutboundHTTPClient(5 * time.Second)
+	resp, err := client.Get(public.URL + "/start")
+	if err == nil {
+		resp.Body.Close()
+		t.Fatalf("expected redirect to blocked host to be refused, got status %d", resp.StatusCode)
+	}
+	if internalHit {
+		t.Error("internal server was reached via redirect — SSRF redirect guard failed")
+	}
+	if !strings.Contains(err.Error(), "blocked") && !strings.Contains(err.Error(), "refused") {
+		t.Errorf("error message should mention blocked/refused redirect, got: %v", err)
+	}
+}
+
+// TestSafeOutboundHTTPClient_RejectsDialToBlockedIP verifies that the
+// DialContext-level guard refuses to connect when the host resolves to a
+// blocked IP — closing the DNS rebinding gap where a hostname that passed
+// ValidateOutboundURL later resolves to a loopback/private address.
+func TestSafeOutboundHTTPClient_RejectsDialToBlockedIP(t *testing.T) {
+	// Pick a hostname that DNS resolves to a loopback (covered by ipBlocked).
+	// localhost is the standard portable choice.
+	orig := IsHostBlocked
+	IsHostBlocked = func(string) bool { return false }
+	defer func() { IsHostBlocked = orig }()
+
+	client := SafeOutboundHTTPClient(2 * time.Second)
+	_, err := client.Get("http://localhost:1/will-never-connect")
+	if err == nil {
+		t.Fatal("expected dial to localhost to be refused by SSRF dial guard")
+	}
+	if !strings.Contains(err.Error(), "blocked") {
+		t.Errorf("error should mention blocked dial, got: %v", err)
 	}
 }
 

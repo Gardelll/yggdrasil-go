@@ -117,15 +117,108 @@ func ipBlocked(ip net.IP) bool {
 	return false
 }
 
+// IsAddrBlocked reports whether an IP address resolved at dial time or
+// redirect time should be refused. It is the separate hook used by the
+// transport-level SSRF guards (DialContext / CheckRedirect) so that tests
+// targeting the entry-level IsHostBlocked do not silently disable the
+// deeper checks. Production callers should leave the default in place.
+var IsAddrBlocked = func(ip net.IP) bool { return ipBlocked(ip) }
+
 // SafeOutboundHTTPClient returns an *http.Client suitable for fetching
-// user-supplied URLs. It enforces a request timeout so callers cannot stall
-// the server indefinitely. Scheme/host validation must be performed separately
-// via ValidateOutboundURL.
+// user-supplied URLs. In addition to a request timeout it installs two SSRF
+// guards that close gaps left by an entry-level ValidateOutboundURL check:
+//
+//  1. A custom DialContext that resolves the target host immediately before
+//     connecting and rejects every returned address that fails IsAddrBlocked.
+//     This defeats DNS rebinding: a hostname that resolved to a public IP
+//     at validation time but later returns 127.0.0.1 / 169.254.169.254 /
+//     RFC1918 cannot be reached.
+//  2. A CheckRedirect callback that re-validates every hop. A whitelisted
+//     external host can no longer 30x-redirect to http://127.0.0.1/ or
+//     http://169.254.169.254/latest/meta-data/.
+//
+// Both guards consult IsAddrBlocked (not the entry-level IsHostBlocked) so
+// tests that whitelist httptest's 127.0.0.1 binding via IsHostBlocked do
+// not accidentally disable the deeper SSRF protection.
 func SafeOutboundHTTPClient(timeout time.Duration) *http.Client {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	return &http.Client{Timeout: timeout}
+	base, ok := http.DefaultTransport.(*http.Transport)
+	var transport *http.Transport
+	if ok {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	transport.Proxy = nil
+
+	baseDialer := &net.Dialer{Timeout: 5 * time.Second}
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		// If the host is already an IP literal, check it once and dial.
+		if ip := net.ParseIP(host); ip != nil {
+			if IsAddrBlocked(ip) {
+				return nil, fmt.Errorf("blocked outbound dial to %s", ip)
+			}
+			return baseDialer.DialContext(ctx, network, addr)
+		}
+		// Re-resolve at dial time to defeat DNS rebinding. Reject if any
+		// returned address is blocked.
+		ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("no addresses for %s", host)
+		}
+		for _, ip := range ips {
+			if IsAddrBlocked(ip) {
+				return nil, fmt.Errorf("blocked outbound dial: %s resolves to %s", host, ip)
+			}
+		}
+		// Dial the first resolved IP directly to ensure the connection
+		// targets exactly the address we just verified (avoids a TOCTOU
+		// where a third resolution differs from ours).
+		return baseDialer.DialContext(ctx, network, net.JoinHostPort(ips[0].String(), port))
+	}
+
+	return &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			scheme := strings.ToLower(req.URL.Scheme)
+			if scheme != "http" && scheme != "https" {
+				return fmt.Errorf("redirect to non-http(s) scheme %q refused", req.URL.Scheme)
+			}
+			host := req.URL.Hostname()
+			if host == "" {
+				return errors.New("redirect missing host")
+			}
+			if ip := net.ParseIP(host); ip != nil {
+				if IsAddrBlocked(ip) {
+					return fmt.Errorf("redirect to blocked address %s refused", ip)
+				}
+				return nil
+			}
+			ips, err := net.DefaultResolver.LookupIP(req.Context(), "ip", host)
+			if err != nil {
+				return fmt.Errorf("redirect host lookup failed: %w", err)
+			}
+			for _, ip := range ips {
+				if IsAddrBlocked(ip) {
+					return fmt.Errorf("redirect to %s blocked (resolves to %s)", host, ip)
+				}
+			}
+			return nil
+		},
+	}
 }
 
 // ValidateOutboundURL parses raw and returns the parsed URL after rejecting
