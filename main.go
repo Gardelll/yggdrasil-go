@@ -75,6 +75,19 @@ func IsSmtpConfigValid(cfg *SmtpCfg) bool {
 	return cfg.SmtpServer != "" && cfg.SmtpPort > 0
 }
 
+// handleListenErr 判断 HTTP server ListenAndServe 返回的错误是否为致命错误。
+// 返回 nil 表示这是 graceful shutdown 引起的正常关闭 (http.ErrServerClosed)，
+// 返回非 nil 表示真实的监听错误（例如端口被占），调用方应让进程退出。
+func handleListenErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
 func main() {
 	configFilePath := "config.ini"
 	cfg, err := ini.LooseLoad(configFilePath)
@@ -287,8 +300,8 @@ func main() {
 		Handler: r,
 	}
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && errors.Is(err, http.ErrServerClosed) {
-			log.Printf("listen: %s\n", err)
+		if err := handleListenErr(srv.ListenAndServe()); err != nil {
+			log.Fatalf("listen: %s", err)
 		}
 	}()
 	log.Printf("已启动, 地址: %s\n", srv.Addr)
