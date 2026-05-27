@@ -113,7 +113,7 @@ func (t *textureServiceImpl) SetTexture(accessToken string, profileId uuid.UUID,
 		return err
 	} else {
 		profile, _ := user.Profile()
-		token.SelectedProfile = *profile
+		t.tokenService.UpdateProfile(user.ID, profile)
 		return nil
 	}
 }
@@ -145,7 +145,7 @@ func (t *textureServiceImpl) UploadTexture(accessToken string, profileId uuid.UU
 		return err
 	} else {
 		profile, _ := user.Profile()
-		token.SelectedProfile = *profile
+		t.tokenService.UpdateProfile(user.ID, profile)
 		return nil
 	}
 }
@@ -166,25 +166,16 @@ func (t *textureServiceImpl) DeleteTexture(accessToken string, profileId uuid.UU
 	if textureType != "SKIN" && textureType != "CAPE" {
 		textureType = "SKIN"
 	}
-	var profile *model.Profile
-	hash, ok := token.SelectedProfile.Textures[textureType]
-	if ok {
-		delete(token.SelectedProfile.Textures, textureType)
-		profile = &token.SelectedProfile
-	} else {
-		p, err := user.Profile()
-		if err != nil {
-			return err
-		}
-		hash, ok = p.Textures[textureType]
-		if ok {
-			delete(p.Textures, textureType)
-		} else {
-			return util.NewForbiddenOperationError(util.MessageProfileNotFound)
-		}
-		profile = p
+	profile, err := user.Profile()
+	if err != nil {
+		return err
 	}
-	return t.db.Transaction(func(tx *gorm.DB) error {
+	hash, ok := profile.Textures[textureType]
+	if !ok {
+		return util.NewForbiddenOperationError(util.MessageProfileNotFound)
+	}
+	delete(profile.Textures, textureType)
+	if err := t.db.Transaction(func(tx *gorm.DB) error {
 		texture := model.Texture{}
 		if err := tx.Select("hash", "used").First(&texture, "hash = ?", hash).Error; err == nil {
 			if texture.Used < 2 {
@@ -195,7 +186,11 @@ func (t *textureServiceImpl) DeleteTexture(accessToken string, profileId uuid.UU
 		}
 		user.SetProfile(profile)
 		return tx.Save(&user).Error
-	})
+	}); err != nil {
+		return err
+	}
+	t.tokenService.UpdateProfile(user.ID, profile)
+	return nil
 }
 
 func (t *textureServiceImpl) saveTexture(user *model.User, skinImage image.Image, textureType string, modelType *model.ModelType) error {

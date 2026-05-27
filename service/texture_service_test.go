@@ -19,14 +19,17 @@ package service
 
 import (
 	"bytes"
+	"encoding/json"
 	"image"
 	"image/color"
 	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 	"yggdrasil-go/cache"
 	"yggdrasil-go/model"
 	"yggdrasil-go/util"
@@ -35,6 +38,116 @@ import (
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
+
+// jsonRoundTripTokenCache simulates Redis behavior: Get always returns a fresh
+// pointer decoded from JSON, so in-place mutations of *model.Token from a
+// previous Get are NOT visible to a subsequent Get unless the caller writes
+// the modified value back via SetWithIndex.
+type jsonRoundTripTokenCache struct {
+	mu      sync.Mutex
+	data    map[string][]byte
+	indexes map[string]map[string]struct{}
+	keyIdx  map[string]string
+}
+
+func newJSONRoundTripTokenCache() *jsonRoundTripTokenCache {
+	return &jsonRoundTripTokenCache{
+		data:    make(map[string][]byte),
+		indexes: make(map[string]map[string]struct{}),
+		keyIdx:  make(map[string]string),
+	}
+}
+
+func (c *jsonRoundTripTokenCache) Get(key string) (*model.Token, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	raw, ok := c.data[key]
+	if !ok {
+		return nil, false
+	}
+	var t model.Token
+	if err := json.Unmarshal(raw, &t); err != nil {
+		return nil, false
+	}
+	return &t, true
+}
+
+func (c *jsonRoundTripTokenCache) Set(key string, value *model.Token, ttl time.Duration) error {
+	return c.SetWithIndex(key, value, ttl, "")
+}
+
+func (c *jsonRoundTripTokenCache) SetWithIndex(key string, value *model.Token, ttl time.Duration, indexKey string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	if old, ok := c.keyIdx[key]; ok && old != "" && old != indexKey {
+		if set := c.indexes[old]; set != nil {
+			delete(set, key)
+		}
+	}
+	c.data[key] = raw
+	c.keyIdx[key] = indexKey
+	if indexKey != "" {
+		if c.indexes[indexKey] == nil {
+			c.indexes[indexKey] = make(map[string]struct{})
+		}
+		c.indexes[indexKey][key] = struct{}{}
+	}
+	return nil
+}
+
+func (c *jsonRoundTripTokenCache) Remove(key string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.data[key]; !ok {
+		return false
+	}
+	if idx := c.keyIdx[key]; idx != "" {
+		if set := c.indexes[idx]; set != nil {
+			delete(set, key)
+		}
+	}
+	delete(c.data, key)
+	delete(c.keyIdx, key)
+	return true
+}
+
+func (c *jsonRoundTripTokenCache) RemoveByIndex(indexKey string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	set, ok := c.indexes[indexKey]
+	if !ok {
+		return nil
+	}
+	removed := make([]string, 0, len(set))
+	for k := range set {
+		delete(c.data, k)
+		delete(c.keyIdx, k)
+		removed = append(removed, k)
+	}
+	delete(c.indexes, indexKey)
+	return removed
+}
+
+func (c *jsonRoundTripTokenCache) GetByIndex(indexKey string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	set, ok := c.indexes[indexKey]
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	return out
+}
+
+// Compile-time interface assertion.
+var _ cache.IndexedCache[*model.Token] = (*jsonRoundTripTokenCache)(nil)
 
 // createTestImage creates a simple test image
 func createTestImage(width, height int, r, g, b uint8) image.Image {
@@ -434,5 +547,139 @@ func TestSetTexture_AllowsLegitimateURL(t *testing.T) {
 	textureService, token, profileId := setupTextureServiceForSSRF(t)
 	if err := textureService.SetTexture(token.AccessToken, profileId, srv.URL+"/skin.png", "SKIN", nil); err != nil {
 		t.Fatalf("expected SetTexture to succeed for legitimate URL, got %v", err)
+	}
+}
+
+// setupTextureServiceWithRedisLikeCache mirrors setupTextureServiceForSSRF but
+// wires a JSON-serializing token cache to mimic the Redis adapter. Under this
+// cache, in-place mutations to *model.Token returned from Get are NOT
+// observable on subsequent Gets -- only an explicit SetWithIndex (i.e. going
+// through TokenService.UpdateProfile) persists changes.
+func setupTextureServiceWithRedisLikeCache(t *testing.T) (TextureService, TokenService, *model.Token, model.User) {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("Failed to connect to database: %v", err)
+	}
+	if err := db.AutoMigrate(&model.User{}, &model.Texture{}); err != nil {
+		t.Fatalf("Failed to migrate database: %v", err)
+	}
+
+	userId := uuid.New()
+	user := model.User{
+		ID:            userId,
+		Email:         "redis@example.com",
+		Password:      "hashedpassword",
+		EmailVerified: true,
+		ProfileName:   "RedisPlayer",
+	}
+	profile := model.NewProfile(userId, "RedisPlayer", model.STEVE, "")
+	user.SetProfile(&profile)
+	if err := db.Create(&user).Error; err != nil {
+		t.Fatalf("Failed to create user: %v", err)
+	}
+
+	tokenService := NewTokenService(newJSONRoundTripTokenCache())
+	textureService := NewTextureService(tokenService, db)
+	token := tokenService.AcquireToken(&user, nil, &profile)
+	return textureService, tokenService, token, user
+}
+
+// TestUploadTexture_PersistsToTokenCache reproduces the bug where UploadTexture
+// mutated the token pointer in-place. Under a Redis-like (JSON serializing)
+// cache, the mutation is lost on the next Get unless the service explicitly
+// writes the updated profile back via TokenService.UpdateProfile.
+func TestUploadTexture_PersistsToTokenCache(t *testing.T) {
+	textureService, tokenService, token, user := setupTextureServiceWithRedisLikeCache(t)
+
+	pngBuf := bytes.Buffer{}
+	if err := png.Encode(&pngBuf, createTestImage(64, 64, 33, 44, 55)); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	if err := textureService.UploadTexture(token.AccessToken, user.ID, &pngBuf, "SKIN", nil); err != nil {
+		t.Fatalf("UploadTexture failed: %v", err)
+	}
+
+	refreshed, ok := tokenService.GetToken(token.AccessToken)
+	if !ok {
+		t.Fatalf("expected token to still be present in cache after UploadTexture")
+	}
+	if _, ok := refreshed.SelectedProfile.Textures["SKIN"]; !ok {
+		t.Fatalf("expected token cache to reflect uploaded SKIN texture, got Textures=%v", refreshed.SelectedProfile.Textures)
+	}
+}
+
+// TestSetTexture_PersistsToTokenCache exercises the same bug via SetTexture.
+func TestSetTexture_PersistsToTokenCache(t *testing.T) {
+	pngBuf := bytes.Buffer{}
+	if err := png.Encode(&pngBuf, createTestImage(64, 64, 11, 22, 33)); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	body := pngBuf.Bytes()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+
+	orig := util.IsHostBlocked
+	util.IsHostBlocked = func(host string) bool { return false }
+	t.Cleanup(func() { util.IsHostBlocked = orig })
+
+	textureService, tokenService, token, user := setupTextureServiceWithRedisLikeCache(t)
+	if err := textureService.SetTexture(token.AccessToken, user.ID, srv.URL+"/skin.png", "SKIN", nil); err != nil {
+		t.Fatalf("SetTexture failed: %v", err)
+	}
+
+	refreshed, ok := tokenService.GetToken(token.AccessToken)
+	if !ok {
+		t.Fatalf("expected token to still be present in cache after SetTexture")
+	}
+	if _, ok := refreshed.SelectedProfile.Textures["SKIN"]; !ok {
+		t.Fatalf("expected token cache to reflect SetTexture SKIN, got Textures=%v", refreshed.SelectedProfile.Textures)
+	}
+}
+
+// TestDeleteTexture_PersistsToTokenCache verifies that DeleteTexture writes the
+// removed-texture state back to the token cache (not just an in-place mutation).
+// We pre-seed the cache with a token whose SelectedProfile already references a
+// SKIN hash so the bug -- mutating only the returned *Token pointer -- becomes
+// observable: under the buggy code the cache copy retains "SKIN", under the
+// fix the cache reflects the deletion via UpdateProfile.
+func TestDeleteTexture_PersistsToTokenCache(t *testing.T) {
+	textureService, tokenService, token, user := setupTextureServiceWithRedisLikeCache(t)
+
+	// Upload a texture so the DB has it and the user.Profile() reflects it.
+	pngBuf := bytes.Buffer{}
+	if err := png.Encode(&pngBuf, createTestImage(64, 64, 77, 88, 99)); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	if err := textureService.UploadTexture(token.AccessToken, user.ID, &pngBuf, "SKIN", nil); err != nil {
+		t.Fatalf("UploadTexture failed: %v", err)
+	}
+
+	// Sanity check (and prerequisite): cache should now reflect the upload
+	// (this is the SetTexture/UploadTexture path of the same bug; it is
+	// asserted separately, but here we also need it so the DeleteTexture
+	// regression assertion is meaningful -- "SKIN" must be present before
+	// deletion for the in-place-mutation bug to manifest as a stale entry.)
+	seeded, ok := tokenService.GetToken(token.AccessToken)
+	if !ok {
+		t.Fatalf("expected token in cache after UploadTexture seed")
+	}
+	if _, ok := seeded.SelectedProfile.Textures["SKIN"]; !ok {
+		t.Fatalf("seed precondition failed: cache should contain SKIN before DeleteTexture, got Textures=%v", seeded.SelectedProfile.Textures)
+	}
+
+	if err := textureService.DeleteTexture(token.AccessToken, user.ID, "SKIN"); err != nil {
+		t.Fatalf("DeleteTexture failed: %v", err)
+	}
+
+	refreshed, ok := tokenService.GetToken(token.AccessToken)
+	if !ok {
+		t.Fatalf("expected token to still be present in cache after DeleteTexture")
+	}
+	if _, exists := refreshed.SelectedProfile.Textures["SKIN"]; exists {
+		t.Fatalf("expected SKIN to be removed from token cache after DeleteTexture, got Textures=%v", refreshed.SelectedProfile.Textures)
 	}
 }
