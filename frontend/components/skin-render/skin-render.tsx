@@ -23,24 +23,26 @@ import {OrbitControls} from '@react-three/drei';
 import {EffectComposer, SSAO} from '@react-three/postprocessing';
 import {BlendFunction} from 'postprocessing';
 
+function configurePixelTexture(texture: THREE.Texture) {
+    texture.magFilter = THREE.NearestFilter;
+    texture.minFilter = THREE.NearestFilter;
+    texture.anisotropy = 0;
+    texture.needsUpdate = true;
+}
+
 function PlayerModel(props: { skinUrl: string, capeUrl?: string, slim?: boolean }) {
     const {skinUrl, capeUrl, slim} = props;
     const skinTexture: THREE.Texture = useLoader(THREE.TextureLoader, skinUrl);
-    skinTexture.magFilter = THREE.NearestFilter;
-    skinTexture.minFilter = THREE.NearestFilter;
-    skinTexture.anisotropy = 0;
-    skinTexture.needsUpdate = true;
+    React.useEffect(() => {
+        configurePixelTexture(skinTexture);
+    }, [skinTexture]);
     const version = (skinTexture.image as HTMLImageElement).height > 32 ? 1 : 0;
 
     const rawCapeTexture: THREE.Texture = useLoader(THREE.TextureLoader, capeUrl ?? skinUrl);
-    const capeTexture = React.useMemo(() => {
-        if (!capeUrl) return undefined;
-        rawCapeTexture.magFilter = THREE.NearestFilter;
-        rawCapeTexture.minFilter = THREE.NearestFilter;
-        rawCapeTexture.anisotropy = 0;
-        rawCapeTexture.needsUpdate = true;
-        return rawCapeTexture;
-    }, [capeUrl, rawCapeTexture]);
+    const capeTexture = capeUrl ? rawCapeTexture : undefined;
+    React.useEffect(() => {
+        if (capeTexture) configurePixelTexture(capeTexture);
+    }, [capeTexture]);
 
     const playerModel = React.useMemo(
         () => createPlayerModel(skinTexture, capeTexture, version, slim),
