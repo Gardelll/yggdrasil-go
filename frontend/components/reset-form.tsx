@@ -76,9 +76,6 @@ export default function ResetForm() {
         } else {
           toast.error('网络错误:' + e.message)
         }
-        clearInterval(timerRef.current)
-        setSubmitting(false)
-        setCountdown(0)
       })
   }
 
