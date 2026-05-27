@@ -22,7 +22,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 	"yggdrasil-go/cache"
 	"yggdrasil-go/dto"
 	"yggdrasil-go/model"
@@ -468,6 +471,75 @@ func TestLoginAllowsLegitimateAttemptFromFreshIP(t *testing.T) {
 	_, err := userService.Login("nobody@test.com", "wrong", nil, false, "10.2.0.1")
 	if isTooManyRequests(err) {
 		t.Fatalf("First login from a fresh IP must not be rate-limited, got 429: %v", err)
+	}
+}
+
+// TestGenerateOneKeyPairSuccess verifies that the extracted helper produces a
+// non-empty PEM-encoded RSA key pair on the happy path.
+func TestGenerateOneKeyPairSuccess(t *testing.T) {
+	kp, err := generateOneKeyPair()
+	if err != nil {
+		t.Fatalf("generateOneKeyPair returned error: %v", err)
+	}
+	if !strings.Contains(kp.PrivateKey, "BEGIN RSA PRIVATE KEY") {
+		t.Errorf("expected PEM-encoded private key, got: %q", kp.PrivateKey)
+	}
+	if !strings.Contains(kp.PublicKey, "BEGIN RSA PUBLIC KEY") {
+		t.Errorf("expected PEM-encoded public key, got: %q", kp.PublicKey)
+	}
+}
+
+// TestGenKeyPairRecoversFromFailureWithoutClosingChannel verifies the bug fix:
+// if RSA key generation fails transiently, the genKeyPair goroutine must NOT
+// panic the whole process and must NOT close u.keyPairCh (which would
+// permanently break getProfileKey). Instead it should back off, retry, and
+// eventually deliver a key pair once generation succeeds again.
+func TestGenKeyPairRecoversFromFailureWithoutClosingChannel(t *testing.T) {
+	// Save and restore package-level injection points.
+	origFn := generateOneKeyPairFn
+	origDelay := genKeyPairRetryDelay
+	defer func() {
+		generateOneKeyPairFn = origFn
+		genKeyPairRetryDelay = origDelay
+	}()
+
+	// Shrink the back-off so the test is fast.
+	genKeyPairRetryDelay = time.Millisecond
+
+	// First two calls fail, third succeeds. If the goroutine panics or closes
+	// the channel on failure, the receive below will observe ok=false or the
+	// test will crash.
+	var calls int32
+	generateOneKeyPairFn = func() (ProfileKeyPair, error) {
+		n := atomic.AddInt32(&calls, 1)
+		if n <= 2 {
+			return ProfileKeyPair{}, errors.New("synthetic rsa failure")
+		}
+		return ProfileKeyPair{
+			PrivateKey: "test-private",
+			PublicKey:  "test-public",
+		}, nil
+	}
+
+	// Build a minimal userServiceImpl and run genKeyPair in a goroutine.
+	u := &userServiceImpl{
+		keyPairCh: make(chan dto.ProfileKeyPair, 1),
+	}
+	go u.genKeyPair()
+
+	select {
+	case kp, ok := <-u.keyPairCh:
+		if !ok {
+			t.Fatal("keyPairCh was closed on failure; goroutine must recover without closing the channel")
+		}
+		if kp.PrivateKey != "test-private" || kp.PublicKey != "test-public" {
+			t.Fatalf("unexpected key pair received: %+v", kp)
+		}
+		if got := atomic.LoadInt32(&calls); got < 3 {
+			t.Fatalf("expected at least 3 calls (2 failures + 1 success), got %d", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for keyPairCh; goroutine likely died on the first failure")
 	}
 }
 

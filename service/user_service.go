@@ -30,6 +30,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 	"golang.org/x/time/rate"
 	"gorm.io/gorm"
+	"log"
 	"net/http"
 	"regexp"
 	"strings"
@@ -560,32 +561,63 @@ func (u *userServiceImpl) getProfileKey(profileId uuid.UUID) (*ProfileKeyPair, e
 	}
 }
 
+// genKeyPairRetryDelay is the back-off applied between failed key generation
+// attempts. Declared as a var so tests can shorten it.
+var genKeyPairRetryDelay = 100 * time.Millisecond
+
+// generateOneKeyPairFn produces a single RSA key pair. It is declared as a
+// package-level variable so tests can inject failures without touching the real
+// crypto stack.
+var generateOneKeyPairFn = generateOneKeyPair
+
+// generateOneKeyPair generates a single RSA-2048 key pair encoded as PEM
+// strings. Extracted from genKeyPair so the failure path is testable and so
+// the goroutine loop can recover from transient errors without crashing the
+// process.
+func generateOneKeyPair() (ProfileKeyPair, error) {
+	keyPair := ProfileKeyPair{}
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return keyPair, fmt.Errorf("rsa.GenerateKey: %w", err)
+	}
+	privateKeyBytes, err := x509.MarshalPKCS8PrivateKey(privateKey)
+	if err != nil {
+		return keyPair, fmt.Errorf("MarshalPKCS8PrivateKey: %w", err)
+	}
+	keyPair.PrivateKey = string(pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: privateKeyBytes,
+	}))
+	publicKeyBytes, err := x509.MarshalPKIXPublicKey(&privateKey.PublicKey)
+	if err != nil {
+		return keyPair, fmt.Errorf("MarshalPKIXPublicKey: %w", err)
+	}
+	keyPair.PublicKey = string(pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PUBLIC KEY",
+		Bytes: publicKeyBytes,
+	}))
+	return keyPair, nil
+}
+
 func (u *userServiceImpl) genKeyPair() {
+	// Recover from any unexpected panic so a failure here never takes down the
+	// whole process. The channel is intentionally NOT closed: closing it would
+	// permanently break getProfileKey for the lifetime of the service.
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("genKeyPair: recovered from panic: %v", r)
+		}
+	}()
 	for {
-		keyPair := ProfileKeyPair{}
-		privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+		keyPair, err := generateOneKeyPairFn()
 		if err != nil {
-			close(u.keyPairCh)
-			panic(err)
+			// Log and back off, then retry. RSA generation should essentially
+			// never fail in practice; if it does we'd rather pause briefly
+			// than crash the process or close the channel.
+			log.Printf("genKeyPair: %v (retrying)", err)
+			time.Sleep(genKeyPairRetryDelay)
+			continue
 		}
-		privateKeyBytes, err := x509.MarshalPKCS8PrivateKey(privateKey)
-		if err != nil {
-			close(u.keyPairCh)
-			panic(err)
-		}
-		keyPair.PrivateKey = string(pem.EncodeToMemory(&pem.Block{
-			Type:  "RSA PRIVATE KEY",
-			Bytes: privateKeyBytes,
-		}))
-		publicKeyBytes, err := x509.MarshalPKIXPublicKey(&privateKey.PublicKey)
-		if err != nil {
-			close(u.keyPairCh)
-			panic(err)
-		}
-		keyPair.PublicKey = string(pem.EncodeToMemory(&pem.Block{
-			Type:  "RSA PUBLIC KEY",
-			Bytes: publicKeyBytes,
-		}))
 		u.keyPairCh <- keyPair
 	}
 }
