@@ -223,7 +223,7 @@ export default function UploadTextureForm(props: {
                   size="icon"
                   className="absolute right-0 top-0 h-full px-3 hover:bg-transparent"
                   onMouseDown={handleMouseDown}
-                  onClick={() => setFilePath('')}
+                  onClick={clearFileSelection}
                   aria-label="清空选择"
                 >
                   <Trash2 className="h-4 w-4" />
@@ -237,7 +237,6 @@ export default function UploadTextureForm(props: {
               hidden
               ref={fileInputElem}
               accept="image/*"
-              value={filePath}
               onChange={handleFilePathChange}
             />
           </div>
