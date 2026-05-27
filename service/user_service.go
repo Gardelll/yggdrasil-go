@@ -499,6 +499,9 @@ func (u *userServiceImpl) ResetPassword(email string, password string, accessTok
 		return util.NewIllegalArgumentError("bad format(password longer than 5)")
 	}
 	hashedPass, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return util.NewIllegalArgumentError("bad format(password too long)")
+	}
 	user.Password = string(hashedPass)
 	user.EmailVerified = true
 	return u.db.Model(&user).Updates(model.User{

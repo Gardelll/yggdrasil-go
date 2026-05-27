@@ -293,6 +293,90 @@ func TestResetPasswordWithoutSMTP(t *testing.T) {
 	}
 }
 
+// TestResetPasswordTooLongPassword tests that ResetPassword properly handles
+// passwords longer than 72 bytes (bcrypt's maximum). Before the fix, the
+// bcrypt error was discarded and an empty hash was written to the DB,
+// effectively locking the user out of their account.
+func TestResetPasswordTooLongPassword(t *testing.T) {
+	// Setup in-memory database
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("Failed to connect to database: %v", err)
+	}
+
+	// Migrate schema
+	err = db.AutoMigrate(&model.User{})
+	if err != nil {
+		t.Fatalf("Failed to migrate database: %v", err)
+	}
+
+	// Create services with SMTP enabled so ResetPassword is allowed
+	smtpConfig := &SmtpConfig{
+		Enabled:               true,
+		SmtpServer:            "localhost",
+		SmtpPort:              25,
+		EmailFrom:             "test@example.com",
+		TitlePrefix:           "[Test]",
+		RegisterTemplate:      "Test template {{.AccessToken}}",
+		ResetPasswordTemplate: "Reset template {{.AccessToken}}",
+	}
+	regTokenCache := cache.NewCache[model.RegToken](nil, "reg_token", 10000000)
+	regTokenService := NewRegTokenService(regTokenCache, smtpConfig)
+	tokenCache := cache.NewIndexedCache[*model.Token](nil, "token", 10000000)
+	tokenService := NewTokenService(tokenCache)
+	profileKeyCache := cache.NewCache[*dto.ProfileKeyPair](nil, "profile_key", 10000)
+	userService := NewUserService(tokenService, regTokenService, db, profileKeyCache, nil, false)
+
+	// Create a verified test user with a known (non-empty) password
+	originalHash := "originalhashedpassword"
+	email := "test4@example.com"
+	user := model.User{
+		ID:            uuid.New(),
+		Email:         email,
+		Password:      originalHash,
+		EmailVerified: true,
+		ProfileName:   "YggTestUser004",
+	}
+	err = db.Create(&user).Error
+	if err != nil {
+		t.Fatalf("Failed to create user: %v", err)
+	}
+
+	// Inject a valid reg token directly into the cache, mimicking a successful
+	// "send reset email" flow without actually contacting SMTP.
+	token := model.NewRegToken(email)
+	if err := regTokenCache.Set(token.AccessToken, token, 0); err != nil {
+		t.Fatalf("Failed to set reg token cache: %v", err)
+	}
+
+	// Build a password longer than bcrypt's 72-byte limit
+	longPassword := ""
+	for i := 0; i < 80; i++ {
+		longPassword += "a"
+	}
+	if len(longPassword) <= 72 {
+		t.Fatalf("test setup: long password is only %d bytes", len(longPassword))
+	}
+
+	// Call ResetPassword - it should return an error and NOT clobber the password
+	err = userService.ResetPassword(email, longPassword, token.AccessToken)
+	if err == nil {
+		t.Error("Expected error from ResetPassword with password longer than 72 bytes, but got nil")
+	}
+
+	// Reload the user and ensure the password was not wiped to an empty string
+	var reloaded model.User
+	if dbErr := db.Where("email = ?", email).First(&reloaded).Error; dbErr != nil {
+		t.Fatalf("Failed to reload user: %v", dbErr)
+	}
+	if reloaded.Password == "" {
+		t.Errorf("Bug reproduced: user.Password was overwritten with empty string; account is now unrecoverable")
+	}
+	if reloaded.Password != originalHash {
+		t.Errorf("Expected user password to remain %q, but got %q", originalHash, reloaded.Password)
+	}
+}
+
 // Helper function to check if string contains substring
 func contains(s, substr string) bool {
 	return len(s) >= len(substr) && (s == substr || len(s) > len(substr) && (s[:len(substr)] == substr || s[len(s)-len(substr):] == substr || containsMiddle(s, substr)))
