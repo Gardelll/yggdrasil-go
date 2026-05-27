@@ -873,12 +873,20 @@ func (u *upstreamService) HasJoined(ctx context.Context, username, serverId stri
 
 	// Send concurrent requests
 	result := u.requestAllUpstreams(ctx, req, func(upstream *UpstreamServiceState) (*UpstreamResponse, error) {
-		// Build full URL with query parameters
-		fullURL := fmt.Sprintf("%s?username=%s&serverId=%s", upstream.HasJoinedURL, username, serverId)
-		if ipAddress != nil && *ipAddress != "" {
-			fullURL += fmt.Sprintf("&ip=%s", *ipAddress)
+		// Build full URL with query parameters, properly escaping each value
+		// to prevent parameter injection via crafted username/serverId/ip.
+		parsedURL, parseErr := url.Parse(upstream.HasJoinedURL)
+		if parseErr != nil {
+			return nil, fmt.Errorf("failed to parse HasJoinedURL: %w", parseErr)
 		}
-		return u.doHTTPRequestWithFullURL(ctx, upstream, "GET", fullURL, nil, false)
+		q := parsedURL.Query()
+		q.Set("username", username)
+		q.Set("serverId", serverId)
+		if ipAddress != nil && *ipAddress != "" {
+			q.Set("ip", *ipAddress)
+		}
+		parsedURL.RawQuery = q.Encode()
+		return u.doHTTPRequestWithFullURL(ctx, upstream, "GET", parsedURL.String(), nil, false)
 	})
 
 	// Log the request

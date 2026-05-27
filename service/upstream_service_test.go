@@ -198,6 +198,94 @@ func TestUpstreamHTTP500MarksUnavailable(t *testing.T) {
 	}
 }
 
+// TestHasJoined_EscapesQueryParams verifies that HasJoined properly URL-escapes
+// the username, serverId and ip query parameters so that crafted profile names
+// (containing '&', '=', etc.) cannot inject or override query parameters on the
+// upstream request. Previously the URL was assembled via fmt.Sprintf without
+// escaping, allowing an attacker who controlled the username to inject arbitrary
+// query parameters (e.g. overriding serverId).
+func TestHasJoined_EscapesQueryParams(t *testing.T) {
+	type captured struct {
+		username string
+		serverId string
+		ip       string
+		raw      string
+	}
+	gotCh := make(chan captured, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		select {
+		case gotCh <- captured{
+			username: q.Get("username"),
+			serverId: q.Get("serverId"),
+			ip:       q.Get("ip"),
+			raw:      r.URL.RawQuery,
+		}:
+		default:
+		}
+		// Minimal valid JoinedResponse JSON so HasJoined parses successfully.
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"00000000000000000000000000000000","name":"foo","properties":[]}`))
+	}))
+	defer server.Close()
+
+	cfg := &util.UpstreamConfig{
+		Services:        []string{"a"},
+		PoolSize:        10,
+		RetryInterval:   100,
+		RecoveryTimeout: 60000,
+	}
+	upstreams := []*util.UpstreamServiceConfig{
+		{
+			Id:              "a",
+			ProfileURL:      server.URL + "/profile/{uuid}",
+			LookupByNameURL: server.URL + "/byname/{username}",
+			LookupByUUIDURL: server.URL + "/byuuid/{uuid}",
+			BulkLookupURL:   server.URL + "/bulk",
+			JoinURL:         server.URL + "/join",
+			HasJoinedURL:    server.URL + "/hasJoined",
+			PublicKeysURL:   server.URL + "/publickeys",
+			Timeout:         5000,
+			Proxy:           "",
+		},
+	}
+
+	svc, err := NewUpstreamService(cfg, upstreams)
+	if err != nil {
+		t.Fatalf("NewUpstreamService: %v", err)
+	}
+
+	// Username crafted to inject an extra serverId param if values are not escaped.
+	maliciousUsername := "foo&serverId=evil"
+	realServerId := "real-server"
+	ip := "1.2.3.4"
+
+	ctx := context.Background()
+	if _, err := svc.HasJoined(ctx, maliciousUsername, realServerId, &ip); err != nil {
+		t.Fatalf("HasJoined: %v", err)
+	}
+
+	var got captured
+	select {
+	case got = <-gotCh:
+	default:
+		t.Fatal("upstream was not hit")
+	}
+
+	if got.username != maliciousUsername {
+		t.Errorf("upstream got username = %q, want %q (raw query: %s)",
+			got.username, maliciousUsername, got.raw)
+	}
+	if got.serverId != realServerId {
+		t.Errorf("upstream got serverId = %q, want %q (raw query: %s) — likely parameter injection via unescaped username",
+			got.serverId, realServerId, got.raw)
+	}
+	if got.ip != ip {
+		t.Errorf("upstream got ip = %q, want %q (raw query: %s)",
+			got.ip, ip, got.raw)
+	}
+}
+
 // TestRedactProxyForLog verifies userinfo is stripped from proxy URLs in log output.
 func TestRedactProxyForLog(t *testing.T) {
 	tests := []struct {
