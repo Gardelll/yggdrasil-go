@@ -60,10 +60,9 @@ export default function UploadTextureForm(props: {
     setFilePath(event.target.value)
 
     if (skinData) {
-      if (type === 'cape' && skinData.capeUrl?.startsWith('blob:')) {
-        URL.revokeObjectURL(skinData.capeUrl)
-      } else if (skinData.skinUrl.startsWith('blob:')) {
-        URL.revokeObjectURL(skinData.skinUrl)
+      const oldUrl = type === 'cape' ? skinData.capeUrl : skinData.skinUrl
+      if (oldUrl?.startsWith('blob:')) {
+        URL.revokeObjectURL(oldUrl)
       }
     }
 
