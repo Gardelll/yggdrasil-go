@@ -600,25 +600,31 @@ func generateOneKeyPair() (ProfileKeyPair, error) {
 }
 
 func (u *userServiceImpl) genKeyPair() {
-	// Recover from any unexpected panic so a failure here never takes down the
-	// whole process. The channel is intentionally NOT closed: closing it would
-	// permanently break getProfileKey for the lifetime of the service.
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("genKeyPair: recovered from panic: %v", r)
-		}
-	}()
 	for {
-		keyPair, err := generateOneKeyPairFn()
-		if err != nil {
-			// Log and back off, then retry. RSA generation should essentially
-			// never fail in practice; if it does we'd rather pause briefly
-			// than crash the process or close the channel.
-			log.Printf("genKeyPair: %v (retrying)", err)
-			time.Sleep(genKeyPairRetryDelay)
-			continue
-		}
-		u.keyPairCh <- keyPair
+		// Recover per-iteration so a panic from generateOneKeyPair (or from the
+		// channel send if that ever became panic-y) does NOT terminate the
+		// goroutine. Function-level recover would catch the panic but then the
+		// for-loop unwinds, the goroutine exits, the channel is never closed,
+		// and every subsequent getProfileKey blocks forever on <-u.keyPairCh —
+		// converting the original "crash the process" bug into a silent hang.
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("genKeyPair: recovered from panic: %v (retrying)", r)
+					time.Sleep(genKeyPairRetryDelay)
+				}
+			}()
+			keyPair, err := generateOneKeyPairFn()
+			if err != nil {
+				// Log and back off, then retry. RSA generation should essentially
+				// never fail in practice; if it does we'd rather pause briefly
+				// than crash the process or close the channel.
+				log.Printf("genKeyPair: %v (retrying)", err)
+				time.Sleep(genKeyPairRetryDelay)
+				return
+			}
+			u.keyPairCh <- keyPair
+		}()
 	}
 }
 

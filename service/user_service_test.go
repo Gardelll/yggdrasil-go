@@ -543,6 +543,55 @@ func TestGenKeyPairRecoversFromFailureWithoutClosingChannel(t *testing.T) {
 	}
 }
 
+// TestGenKeyPairRecoversFromPanicWithoutHanging verifies the deeper bug fix:
+// even when generateOneKeyPair PANICS (not just returns an error), the
+// goroutine must recover per-iteration and continue producing keys, rather
+// than letting the panic unwind the for-loop and silently leave the channel
+// orphaned. The earlier function-level defer recover would have hung the
+// goroutine here — the channel was never closed and getProfileKey blocks
+// forever on <-u.keyPairCh, turning "crash the process" into "silent hang".
+func TestGenKeyPairRecoversFromPanicWithoutHanging(t *testing.T) {
+	origFn := generateOneKeyPairFn
+	origDelay := genKeyPairRetryDelay
+	defer func() {
+		generateOneKeyPairFn = origFn
+		genKeyPairRetryDelay = origDelay
+	}()
+	genKeyPairRetryDelay = time.Millisecond
+
+	var calls int32
+	generateOneKeyPairFn = func() (ProfileKeyPair, error) {
+		n := atomic.AddInt32(&calls, 1)
+		if n <= 2 {
+			panic("synthetic rsa panic")
+		}
+		return ProfileKeyPair{
+			PrivateKey: "after-panic-private",
+			PublicKey:  "after-panic-public",
+		}, nil
+	}
+
+	u := &userServiceImpl{
+		keyPairCh: make(chan dto.ProfileKeyPair, 1),
+	}
+	go u.genKeyPair()
+
+	select {
+	case kp, ok := <-u.keyPairCh:
+		if !ok {
+			t.Fatal("keyPairCh was closed after panic; goroutine must recover without closing the channel")
+		}
+		if kp.PrivateKey != "after-panic-private" {
+			t.Fatalf("unexpected key pair received after panic: %+v", kp)
+		}
+		if got := atomic.LoadInt32(&calls); got < 3 {
+			t.Fatalf("expected at least 3 calls (2 panics + 1 success), got %d", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for keyPairCh after panic; goroutine exited and orphaned the channel")
+	}
+}
+
 // Helper function to check if string contains substring
 func contains(s, substr string) bool {
 	return len(s) >= len(substr) && (s == substr || len(s) > len(substr) && (s[:len(substr)] == substr || s[len(s)-len(substr):] == substr || containsMiddle(s, substr)))
