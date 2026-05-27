@@ -81,7 +81,7 @@ func (u *userRouterImpl) Login(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusForbidden, util.NewForbiddenOperationError(err.Error()))
 		return
 	}
-	response, err := u.userService.Login(request.Username, request.Password, request.ClientToken, request.RequestUser)
+	response, err := u.userService.Login(request.Username, request.Password, request.ClientToken, request.RequestUser, c.ClientIP())
 	if err != nil {
 		util.HandleError(c, err)
 		return
@@ -156,7 +156,7 @@ func (u *userRouterImpl) Signout(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusForbidden, util.NewForbiddenOperationError(err.Error()))
 		return
 	}
-	err = u.userService.Signout(request.Username, request.Password)
+	err = u.userService.Signout(request.Username, request.Password, c.ClientIP())
 	if err != nil {
 		util.HandleError(c, err)
 		return

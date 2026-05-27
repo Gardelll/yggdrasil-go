@@ -42,12 +42,12 @@ import (
 
 type UserService interface {
 	Register(ctx context.Context, username, password, profileName, ip string) (*dto.UserResponse, error)
-	Login(username string, password string, clientToken *string, requestUser bool) (*dto.LoginResponse, error)
+	Login(username string, password string, clientToken *string, requestUser bool, ip string) (*dto.LoginResponse, error)
 	ChangeProfile(ctx context.Context, accessToken string, clientToken *string, changeTo string) error
 	Refresh(accessToken string, clientToken *string, requestUser bool, selectedProfile *dto.ProfileResponse) (*dto.LoginResponse, error)
 	Validate(accessToken string, clientToken *string) error
 	Invalidate(accessToken string) error
-	Signout(username string, password string) error
+	Signout(username string, password string, ip string) error
 	UsernameToUUID(ctx context.Context, username string) (*dto.ProfileResponse, error)
 	UUIDToUUID(ctx context.Context, profileId uuid.UUID) (*dto.ProfileResponse, error)
 	QueryUUIDs(ctx context.Context, usernames []string) ([]dto.ProfileResponse, error)
@@ -158,8 +158,8 @@ func isInvalidProfileName(name string) bool {
 	//return name == "" || !name.matches("^[0-1a-zA-Z_]{2,16}$");
 }
 
-func (u *userServiceImpl) Login(username string, password string, clientToken *string, requestUser bool) (*LoginResponse, error) {
-	if !u.allowUser(username) {
+func (u *userServiceImpl) Login(username string, password string, clientToken *string, requestUser bool, ip string) (*LoginResponse, error) {
+	if !u.allowIP(ip) || !u.allowUser(username) {
 		return nil, util.YggdrasilError{
 			Status:       http.StatusTooManyRequests,
 			ErrorCode:    "ForbiddenOperationException",
@@ -292,8 +292,8 @@ func (u *userServiceImpl) Invalidate(accessToken string) error {
 	return util.NewForbiddenOperationError(util.MessageInvalidToken)
 }
 
-func (u *userServiceImpl) Signout(username string, password string) error {
-	if !u.allowUser(username) {
+func (u *userServiceImpl) Signout(username string, password string, ip string) error {
+	if !u.allowIP(ip) || !u.allowUser(username) {
 		return util.YggdrasilError{
 			Status:       http.StatusTooManyRequests,
 			ErrorCode:    "ForbiddenOperationException",
@@ -510,32 +510,41 @@ func (u *userServiceImpl) ResetPassword(email string, password string, accessTok
 	}).Error
 }
 
-func (u *userServiceImpl) allowUser(username string) bool {
-	if value, ok := u.limitLruCache.Get(username); ok {
-		if limiter, ok := value.(*rate.Limiter); ok {
-			return limiter.Allow()
-		} else {
-			u.limitLruCache.Remove(username)
-		}
-	} else {
-		limiter := rate.NewLimiter(0.2, 3)
-		u.limitLruCache.Add(username, limiter)
-	}
-	return true
-}
-
-func (u *userServiceImpl) allowEmail(key string) bool {
+// allow looks up (or creates) a token-bucket limiter for the given cache key
+// and consumes one token. Newly created limiters also consume their first
+// token immediately, so the very first request is not given a "free pass"
+// outside the configured burst budget.
+func (u *userServiceImpl) allow(key string, rps rate.Limit, burst int) bool {
 	if value, ok := u.limitLruCache.Get(key); ok {
 		if limiter, ok := value.(*rate.Limiter); ok {
 			return limiter.Allow()
-		} else {
-			u.limitLruCache.Remove(key)
 		}
-	} else {
-		limiter := rate.NewLimiter(0.02, 1)
-		u.limitLruCache.Add(key, limiter)
+		u.limitLruCache.Remove(key)
 	}
-	return true
+	limiter := rate.NewLimiter(rps, burst)
+	u.limitLruCache.Add(key, limiter)
+	return limiter.Allow()
+}
+
+func (u *userServiceImpl) allowUser(username string) bool {
+	return u.allow("user:"+username, 0.2, 3)
+}
+
+// allowIP throttles login/signout attempts per-source-IP so that an attacker
+// cannot bypass the per-username limiter by rotating usernames. The burst is
+// generous enough to accommodate legitimate users behind shared NATs while
+// still cutting off bcrypt-amplified credential-stuffing floods.
+func (u *userServiceImpl) allowIP(ip string) bool {
+	if ip == "" {
+		return true
+	}
+	return u.allow("ip:"+ip, 0.5, 10)
+}
+
+func (u *userServiceImpl) allowEmail(key string) bool {
+	// `key` already carries its own "ip:" / "email:" prefix from the caller
+	// (see SendEmail), so it does not need an additional namespace.
+	return u.allow(key, 0.02, 1)
 }
 
 func (u *userServiceImpl) getProfileKey(profileId uuid.UUID) (*ProfileKeyPair, error) {

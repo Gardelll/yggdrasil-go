@@ -19,7 +19,9 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"testing"
 	"yggdrasil-go/cache"
 	"yggdrasil-go/dto"
@@ -374,6 +376,98 @@ func TestResetPasswordTooLongPassword(t *testing.T) {
 	}
 	if reloaded.Password != originalHash {
 		t.Errorf("Expected user password to remain %q, but got %q", originalHash, reloaded.Password)
+	}
+}
+
+// newLoginTestService builds an isolated user service for login rate-limit tests.
+func newLoginTestService(t *testing.T) UserService {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("Failed to connect to database: %v", err)
+	}
+	if err := db.AutoMigrate(&model.User{}); err != nil {
+		t.Fatalf("Failed to migrate database: %v", err)
+	}
+	smtpConfig := &SmtpConfig{Enabled: false}
+	regTokenCache := cache.NewCache[model.RegToken](nil, "reg_token", 10000000)
+	regTokenService := NewRegTokenService(regTokenCache, smtpConfig)
+	tokenCache := cache.NewIndexedCache[*model.Token](nil, "token", 10000000)
+	tokenService := NewTokenService(tokenCache)
+	profileKeyCache := cache.NewCache[*dto.ProfileKeyPair](nil, "profile_key", 10000)
+	return NewUserService(tokenService, regTokenService, db, profileKeyCache, nil, false)
+}
+
+// isTooManyRequests returns true if err is a 429 YggdrasilError.
+func isTooManyRequests(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ygg util.YggdrasilError
+	if errors.As(err, &ygg) {
+		return ygg.Status == http.StatusTooManyRequests
+	}
+	return false
+}
+
+// TestLoginIPRateLimitBlocksUsernameRotation ensures that an attacker who
+// rotates the username on every attempt from a single IP eventually gets
+// throttled. Prior to the fix, the limiter was keyed only on the username, so
+// an attacker could spend an unbounded amount of bcrypt CPU by simply varying
+// the username on each attempt.
+func TestLoginIPRateLimitBlocksUsernameRotation(t *testing.T) {
+	userService := newLoginTestService(t)
+
+	const attempts = 50
+	const ip = "10.0.0.42"
+	throttled := false
+	for i := 0; i < attempts; i++ {
+		username := fmt.Sprintf("nonexistent_%d@test.com", i)
+		_, err := userService.Login(username, "wrong", nil, false, ip)
+		if isTooManyRequests(err) {
+			throttled = true
+			break
+		}
+	}
+	if !throttled {
+		t.Fatalf("Expected at least one of %d rotating-username attempts from a single IP to be rate-limited, but none were", attempts)
+	}
+}
+
+// TestLoginPerUsernameFirstAttemptCountsTowardsBurst ensures that the first
+// login attempt for a given username actually consumes a token from the
+// rate-limiter, instead of being granted for free. Otherwise burst+1 attempts
+// are allowed before the first throttling kicks in.
+func TestLoginPerUsernameFirstAttemptCountsTowardsBurst(t *testing.T) {
+	userService := newLoginTestService(t)
+
+	// Use a different IP per attempt so the IP-level limiter (with a higher
+	// burst) cannot mask the per-username limiter behaviour we're testing.
+	const username = "victim@test.com"
+	throttled := false
+	// allowUser uses burst=3, so within 5 attempts we must see at least one
+	// throttling response if the first attempt correctly consumed a token.
+	for i := 0; i < 5; i++ {
+		ip := fmt.Sprintf("10.1.0.%d", i+1)
+		_, err := userService.Login(username, "wrong", nil, false, ip)
+		if isTooManyRequests(err) {
+			throttled = true
+			break
+		}
+	}
+	if !throttled {
+		t.Fatalf("Expected per-username rate limiter to throttle within 5 attempts, but none were throttled (first-attempt-free bug)")
+	}
+}
+
+// TestLoginAllowsLegitimateAttemptFromFreshIP ensures the IP-level rate
+// limiter does not accidentally block a single legitimate login from a fresh
+// IP address (regression guard for the rate-limit hardening).
+func TestLoginAllowsLegitimateAttemptFromFreshIP(t *testing.T) {
+	userService := newLoginTestService(t)
+	_, err := userService.Login("nobody@test.com", "wrong", nil, false, "10.2.0.1")
+	if isTooManyRequests(err) {
+		t.Fatalf("First login from a fresh IP must not be rate-limited, got 429: %v", err)
 	}
 }
 
