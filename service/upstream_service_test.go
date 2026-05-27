@@ -18,7 +18,10 @@
 package service
 
 import (
+	"context"
 	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"yggdrasil-go/util"
@@ -122,6 +125,76 @@ func TestNewUpstreamService_InvalidProxy(t *testing.T) {
 	}
 	if _, err := NewUpstreamService(cfg, upstreams); err == nil {
 		t.Error("expected error for invalid proxy URL, got nil")
+	}
+}
+
+// TestUpstreamHTTP500MarksUnavailable verifies that a persistently failing
+// upstream (returning HTTP 500) is correctly marked as unavailable by the
+// circuit breaker. Previously the goroutine in requestAllUpstreams treated
+// any non-nil response as success and unconditionally called
+// markUpstreamAvailable, so 5xx responses never tripped the breaker.
+func TestUpstreamHTTP500MarksUnavailable(t *testing.T) {
+	var hits int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(&hits, 1)
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	cfg := &util.UpstreamConfig{
+		Services:        []string{"bad"},
+		PoolSize:        10,
+		RetryInterval:   100,
+		RecoveryTimeout: 60000,
+	}
+	upstreams := []*util.UpstreamServiceConfig{
+		{
+			Id:              "bad",
+			ProfileURL:      server.URL + "/profile/{uuid}",
+			LookupByNameURL: server.URL + "/byname/{username}",
+			LookupByUUIDURL: server.URL + "/byuuid/{uuid}",
+			BulkLookupURL:   server.URL + "/bulk",
+			JoinURL:         server.URL + "/join",
+			HasJoinedURL:    server.URL + "/hasJoined",
+			PublicKeysURL:   server.URL + "/publickeys",
+			Timeout:         5000,
+			Proxy:           "",
+		},
+	}
+
+	svc, err := NewUpstreamService(cfg, upstreams)
+	if err != nil {
+		t.Fatalf("NewUpstreamService: %v", err)
+	}
+
+	// Trigger a lookup; the upstream returns 500. We don't care about the
+	// return value of LookupProfile here, only the resulting circuit state.
+	ctx := context.Background()
+	_, _ = svc.LookupProfile(ctx, "00000000-0000-0000-0000-000000000000", false)
+
+	if atomic.LoadInt64(&hits) == 0 {
+		t.Fatal("expected upstream to be hit at least once")
+	}
+
+	statuses := svc.GetUpstreamStatus()
+	info, ok := statuses["bad"]
+	if !ok {
+		t.Fatalf("expected upstream %q in status map, got %v", "bad", statuses)
+	}
+
+	if info.Status != string(StatusUnavailable) {
+		t.Errorf("upstream status = %q, want %q (HTTP 500 should trip the breaker)",
+			info.Status, StatusUnavailable)
+	}
+	if info.FailureCount == 0 {
+		t.Errorf("FailureCount = 0, want > 0 (HTTP 500 should be recorded as a failure)")
+	}
+	if info.SuccessCount != 0 {
+		t.Errorf("SuccessCount = %d, want 0 (HTTP 500 must not be counted as a success)",
+			info.SuccessCount)
+	}
+	if info.TotalRequests == 0 {
+		t.Errorf("TotalRequests = 0, want > 0 (the request attempt should be recorded)")
 	}
 }
 

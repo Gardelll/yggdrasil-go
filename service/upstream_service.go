@@ -487,6 +487,13 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 				upstreamResp.Error = err
 				upstreamResp.ErrorMsg = err.Error()
 
+				// Count the attempt even on transport error so circuit-breaker
+				// statistics (TotalRequests) stay meaningful.
+				state.mu.Lock()
+				state.TotalRequests++
+				state.TotalDuration += duration
+				state.mu.Unlock()
+
 				// Mark upstream as unavailable
 				u.markUpstreamUnavailable(state.ID, err)
 			} else if resp != nil {
@@ -494,16 +501,34 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 				upstreamResp.StatusCode = resp.StatusCode
 				upstreamResp.Body = resp.Body
 				upstreamResp.Error = resp.Error
+				if resp.Error != nil {
+					upstreamResp.ErrorMsg = resp.Error.Error()
+				}
 
-				// Update statistics
-				state.mu.Lock()
-				state.SuccessCount++
-				state.TotalRequests++
-				state.TotalDuration += duration
-				state.mu.Unlock()
+				if resp.IsSuccess {
+					// Update statistics on the success path
+					state.mu.Lock()
+					state.SuccessCount++
+					state.TotalRequests++
+					state.TotalDuration += duration
+					state.mu.Unlock()
 
-				// Mark as available (in case it was recovered)
-				u.markUpstreamAvailable(state.ID)
+					// Mark as available (in case it was recovered)
+					u.markUpstreamAvailable(state.ID)
+				} else {
+					// Non-2xx (and not a treat-as-success 204) — record as failure
+					// so the circuit breaker can eventually trip.
+					state.mu.Lock()
+					state.TotalRequests++
+					state.TotalDuration += duration
+					state.mu.Unlock()
+
+					failErr := resp.Error
+					if failErr == nil {
+						failErr = fmt.Errorf("upstream HTTP %d", resp.StatusCode)
+					}
+					u.markUpstreamUnavailable(state.ID, failErr)
+				}
 			}
 
 			select {
