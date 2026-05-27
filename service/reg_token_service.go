@@ -23,10 +23,15 @@ import (
 	"github.com/wneessen/go-mail"
 	"regexp"
 	"text/template"
+	"time"
 	"yggdrasil-go/cache"
 	"yggdrasil-go/model"
 	"yggdrasil-go/util"
 )
+
+// regTokenTTL 与 model.RegToken.IsValid 中的过期窗口保持一致，
+// 防止缓存条目无 TTL 永久驻留导致 Redis 键空间无界增长 / Memory LRU 被过期 entry 占满。
+const regTokenTTL = 10 * time.Minute
 
 type RegTokenService interface {
 	SendTokenEmail(tokenType RegTokenType, email string) error
@@ -105,7 +110,7 @@ func (r *regTokenServiceImpl) SendTokenEmail(tokenType RegTokenType, email strin
 	}
 
 	token := model.NewRegToken(email)
-	_ = r.tokenCache.Set(token.AccessToken, token, 0)
+	_ = r.tokenCache.Set(token.AccessToken, token, regTokenTTL)
 
 	var subject, body string
 	buf := bytes.Buffer{}

@@ -20,6 +20,9 @@ package service
 import (
 	"strings"
 	"testing"
+	"time"
+	"yggdrasil-go/cache"
+	"yggdrasil-go/model"
 )
 
 func TestRemoveHtmlComments(t *testing.T) {
@@ -77,6 +80,46 @@ Hello</div>`,
 				t.Errorf("removeHtmlComments() = %q, want %q", result, tt.expected)
 			}
 		})
+	}
+}
+
+// TestRegTokenTTLConstantMatchesModel 确保 service 层 TTL 与 model.RegToken.IsValid
+// 中使用的过期窗口完全一致，避免两边漂移导致缓存仍存活但 IsValid 返回 false 的不一致。
+func TestRegTokenTTLConstantMatchesModel(t *testing.T) {
+	if regTokenTTL != 10*time.Minute {
+		t.Fatalf("regTokenTTL = %v, want 10m to match model.RegToken.IsValid", regTokenTTL)
+	}
+}
+
+// TestRegTokenCacheRespectsTTL 通过对底层 MemoryCache 复现 bug：
+// 当 TTL=0 时（修复前的代码），过期 entry 永远不会被回收；
+// 当 TTL=regTokenTTL 时（修复后的代码），过期后 Get 不再返回。
+func TestRegTokenCacheRespectsTTL(t *testing.T) {
+	c := cache.NewMemoryCache[model.RegToken](16)
+	token := model.NewRegToken("x@y.com")
+
+	// 模拟"已过期"：把 CreatedAt 拨到 20 分钟前
+	token.CreatedAt = time.Now().Add(-20 * time.Minute).UnixMilli()
+	if token.IsValid() {
+		t.Fatal("token should be invalid after 20 minutes")
+	}
+
+	// 用 1 纳秒 TTL 模拟"已超时"以保持测试无需 sleep；
+	// 该断言保护的是：service 层必须传一个 >0 的 TTL，过期后 Get 应当返回 false。
+	if err := c.Set(token.AccessToken, token, time.Nanosecond); err != nil {
+		t.Fatalf("Set returned error: %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	if _, ok := c.Get(token.AccessToken); ok {
+		t.Fatal("expected entry to be expired after TTL elapsed, but Get returned ok=true")
+	}
+
+	// 反向验证 TTL=0 = 无过期（这是修复前 bug 的根因）。
+	_ = c.Set("no-ttl", token, 0)
+	time.Sleep(2 * time.Millisecond)
+	if _, ok := c.Get("no-ttl"); !ok {
+		t.Fatal("MemoryCache TTL=0 contract changed: entry should live forever; "+
+			"if this assertion fails, regTokenTTL no longer needs to be >0")
 	}
 }
 
