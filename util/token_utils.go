@@ -52,10 +52,11 @@ func ParseOfficialToken(token string) (id, name string, err error) {
 	if firstDot == -1 {
 		return id, name, errors.New("invalid token")
 	}
-	secondDot := 1 + firstDot + strings.IndexRune(token[firstDot+1:], '.')
-	if secondDot == -1 {
+	rel := strings.IndexRune(token[firstDot+1:], '.')
+	if rel == -1 {
 		return id, name, errors.New("invalid token")
 	}
+	secondDot := firstDot + 1 + rel
 	jsonBase64 := token[firstDot+1 : secondDot]
 	jsonDecoded, err := base64.RawURLEncoding.DecodeString(jsonBase64)
 	if err != nil {
