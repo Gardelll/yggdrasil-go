@@ -107,7 +107,7 @@ export default function UserPage() {
 
   const logout = () => {
     if (!appState) return
-    axios.post('/authserver/signout', { accessToken: appState.accessToken })
+    axios.post('/authserver/invalidate', { accessToken: appState.accessToken })
       .catch(() => {})
       .finally(() => {
         clearAuthState()
