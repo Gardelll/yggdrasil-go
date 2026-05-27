@@ -40,7 +40,12 @@ export async function fetchSkinData(uuid: string): Promise<SkinData> {
     return getDefaultSkin(uuid)
   }
 
-  const profile: ProfileTextures = JSON.parse(window.atob(texturesProp.value))
+  let profile: ProfileTextures
+  try {
+    profile = JSON.parse(window.atob(texturesProp.value))
+  } catch {
+    return getDefaultSkin(uuid)
+  }
   const data: SkinData = { skinUrl: '' }
 
   if (profile.textures?.SKIN) {
