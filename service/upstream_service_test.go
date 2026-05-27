@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"yggdrasil-go/util"
 )
@@ -284,6 +285,103 @@ func TestHasJoined_EscapesQueryParams(t *testing.T) {
 		t.Errorf("upstream got ip = %q, want %q (raw query: %s)",
 			got.ip, ip, got.raw)
 	}
+}
+
+// TestNewUpstreamService_NonPositiveConfigFallback verifies that NewUpstreamService
+// normalizes non-positive RetryInterval / PoolSize / RecoveryTimeout values to safe
+// defaults. Previously a misconfigured `retry_interval = 0` (e.g. via INI override)
+// would crash shouldRetryUnavailableUpstream with an integer divide-by-zero panic
+// the first time an upstream was marked unavailable and re-evaluated; and a
+// `pool_size = 0` would cause semaphore.NewWeighted(0) to block all Acquire calls
+// forever, hanging every lookup.
+func TestNewUpstreamService_NonPositiveConfigFallback(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	cfg := &util.UpstreamConfig{
+		Services:        []string{"bad"},
+		PoolSize:        0, // intentionally invalid
+		RetryInterval:   0, // intentionally invalid — would cause divide-by-zero panic
+		RecoveryTimeout: 0, // intentionally invalid
+	}
+	upstreams := []*util.UpstreamServiceConfig{
+		{
+			Id:              "bad",
+			ProfileURL:      server.URL + "/profile/{uuid}",
+			LookupByNameURL: server.URL + "/byname/{username}",
+			LookupByUUIDURL: server.URL + "/byuuid/{uuid}",
+			BulkLookupURL:   server.URL + "/bulk",
+			JoinURL:         server.URL + "/join",
+			HasJoinedURL:    server.URL + "/hasJoined",
+			PublicKeysURL:   server.URL + "/publickeys",
+			Timeout:         5000,
+			Proxy:           "",
+		},
+	}
+
+	svc, err := NewUpstreamService(cfg, upstreams)
+	if err != nil {
+		t.Fatalf("NewUpstreamService: %v", err)
+	}
+
+	impl, ok := svc.(*upstreamService)
+	if !ok {
+		t.Fatalf("svc is not *upstreamService, got %T", svc)
+	}
+
+	// After normalization the config fields must be strictly positive so that
+	// downstream arithmetic (modulo) and semaphore sizing are safe.
+	if impl.config.RetryInterval <= 0 {
+		t.Errorf("config.RetryInterval = %d, want > 0 (must be normalized to a safe default)",
+			impl.config.RetryInterval)
+	}
+	if impl.config.PoolSize <= 0 {
+		t.Errorf("config.PoolSize = %d, want > 0 (must be normalized to a safe default)",
+			impl.config.PoolSize)
+	}
+	if impl.config.RecoveryTimeout <= 0 {
+		t.Errorf("config.RecoveryTimeout = %d, want > 0 (must be normalized to a safe default)",
+			impl.config.RecoveryTimeout)
+	}
+
+	// Drive the upstream into the Unavailable state by issuing one lookup
+	// (the test server returns 500, which trips the circuit breaker). Use a
+	// short-deadline context so that, if PoolSize were left at 0, the
+	// semaphore-blocked Acquire would unblock via ctx.Done() instead of
+	// deadlocking the whole test.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, _ = svc.LookupProfile(ctx, "00000000-0000-0000-0000-000000000000", false)
+
+	state := impl.upstreams["bad"]
+	if state == nil {
+		t.Fatal("expected upstream 'bad' to be present")
+	}
+
+	// Force the state into a window where the modulo branch is reached:
+	// Unavailable, with RetryAt in the future so the time-based recovery
+	// short-circuit does not fire. With RetryInterval == 0 (pre-fix) this
+	// path panicked with "integer divide by zero".
+	state.mu.Lock()
+	state.Status = StatusUnavailable
+	state.RetryAt = time.Now().Add(time.Hour)
+	state.mu.Unlock()
+
+	// Make sure requestCounter is non-zero so the modulo is actually evaluated
+	// (any value works — the panic happens regardless of dividend).
+	impl.incrementRequestCounter()
+
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("shouldRetryUnavailableUpstream panicked: %v "+
+					"(retry_interval must be normalized to avoid divide-by-zero)", r)
+			}
+		}()
+		_ = impl.shouldRetryUnavailableUpstream(state)
+	}()
 }
 
 // TestRedactProxyForLog verifies userinfo is stripped from proxy URLs in log output.

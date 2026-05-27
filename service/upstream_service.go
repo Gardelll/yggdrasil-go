@@ -238,6 +238,23 @@ func NewUpstreamService(config *util.UpstreamConfig, upstreamConfigs []*util.Ups
 		return nil, errors.New("upstream config cannot be nil")
 	}
 
+	// Normalize non-positive numeric fields to safe defaults. An INI override like
+	// `retry_interval = 0` otherwise crashes shouldRetryUnavailableUpstream with an
+	// integer divide-by-zero, and `pool_size = 0` makes semaphore.NewWeighted(0)
+	// block every Acquire forever (hanging all lookups).
+	if config.RetryInterval <= 0 {
+		log.Printf("警告，upstream.retry_interval 非正数 (%d)，回退默认值 100", config.RetryInterval)
+		config.RetryInterval = 100
+	}
+	if config.PoolSize <= 0 {
+		log.Printf("警告，upstream.pool_size 非正数 (%d)，回退默认值 100", config.PoolSize)
+		config.PoolSize = 100
+	}
+	if config.RecoveryTimeout <= 0 {
+		log.Printf("警告，upstream.recovery_timeout 非正数 (%d)，回退默认值 600000", config.RecoveryTimeout)
+		config.RecoveryTimeout = 600000
+	}
+
 	// Initialize the goroutine pool
 	pool := NewUpstreamServicePool(config.PoolSize)
 
