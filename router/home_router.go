@@ -20,6 +20,7 @@ package router
 import (
 	"encoding/base64"
 	"encoding/pem"
+	"fmt"
 	"net/http"
 	"sync"
 	"time"
@@ -51,14 +52,19 @@ type homeRouterImpl struct {
 	cachedAt     time.Time
 }
 
-func NewHomeRouter(meta *dto.ServerMeta, upstreamService service.IUpstreamService) HomeRouter {
+// NewHomeRouter 构造首页路由实现。若 meta.SignaturePublickey 不是有效 PEM，
+// 返回 error 而非在解码 nil 上触发 panic。
+func NewHomeRouter(meta *dto.ServerMeta, upstreamService service.IUpstreamService) (HomeRouter, error) {
 	signaturePubKey, _ := pem.Decode([]byte(meta.SignaturePublickey))
+	if signaturePubKey == nil {
+		return nil, fmt.Errorf("meta.SignaturePublickey 不是有效的 PEM 格式")
+	}
 	homeRouter := homeRouterImpl{
 		serverMeta:      *meta,
 		myPubKey:        dto.KeyPair{PublicKey: base64.StdEncoding.EncodeToString(signaturePubKey.Bytes)},
 		upstreamService: upstreamService,
 	}
-	return &homeRouter
+	return &homeRouter, nil
 }
 
 // Home 首页路由

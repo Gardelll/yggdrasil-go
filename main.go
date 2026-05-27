@@ -24,6 +24,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"github.com/gin-gonic/gin"
 	"gopkg.in/ini.v1"
 	"gorm.io/gorm"
@@ -187,7 +188,9 @@ func main() {
 	} else {
 		log.Println("SMTP 配置缺失, 已禁用邮箱验证")
 	}
-	checkRsaKeyFile(privateKeyPath, publicKeyPath)
+	if err := checkRsaKeyFile(privateKeyPath, publicKeyPath); err != nil {
+		log.Fatalln("RSA 密钥文件检查失败:", err)
+	}
 	publicKeyContent, err := os.ReadFile(publicKeyPath)
 	if err != nil {
 		log.Fatal("无法读取公钥内容", err)
@@ -288,7 +291,9 @@ func main() {
 	}
 	_ = cfg.Section("cache").MapTo(&cacheCfg)
 	log.Printf("缓存驱动: %s", cacheCfg.Driver)
-	router.InitRouters(r, db, &serverMeta, &smtpConfig, meta.SkinRootUrl, upstreamService, serverCfg.OfflineUUID, &cacheCfg)
+	if err := router.InitRouters(r, db, &serverMeta, &smtpConfig, meta.SkinRootUrl, upstreamService, serverCfg.OfflineUUID, &cacheCfg); err != nil {
+		log.Fatalln("无法初始化路由:", err)
+	}
 	r.Static("/profile", "assets")
 	r.NoRoute(func(c *gin.Context) {
 		if strings.HasPrefix(c.Request.URL.Path, "/profile/") {
@@ -317,58 +322,69 @@ func main() {
 	log.Println("退出")
 }
 
-func checkRsaKeyFile(privateKeyPath string, publicKeyPath string) {
+// checkRsaKeyFile 确保 RSA 私钥/公钥文件存在并加载到 util.PrivateKey。
+// 若私钥文件不存在则生成新的密钥对；若已存在则解析它。
+// 返回 error 而非 log.Fatal，以便上层在测试或正常运行时统一处理。
+func checkRsaKeyFile(privateKeyPath string, publicKeyPath string) error {
 	_, err := os.Stat(privateKeyPath)
 	if err != nil && os.IsNotExist(err) {
 		privatePem, err := os.OpenFile(privateKeyPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
 		if err != nil {
-			log.Fatalln("无法创建私钥文件", err)
+			return fmt.Errorf("无法创建私钥文件: %w", err)
 		}
 		defer privatePem.Close()
 		publicPem, err := os.OpenFile(publicKeyPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
 		if err != nil {
-			log.Fatalln("无法创建公钥文件", err)
+			return fmt.Errorf("无法创建公钥文件: %w", err)
 		}
 		defer publicPem.Close()
 		privateKey, err := rsa.GenerateKey(rand.Reader, 4096)
-		util.PrivateKey = privateKey
 		if err != nil {
-			log.Fatalln("无法生成 RSA 密钥", err)
+			return fmt.Errorf("无法生成 RSA 密钥: %w", err)
 		}
+		util.PrivateKey = privateKey
 		privateKeyBytes, err := x509.MarshalPKCS8PrivateKey(privateKey)
 		if err != nil {
-			log.Fatalln("无法序列化 RSA 密钥", err)
+			return fmt.Errorf("无法序列化 RSA 密钥: %w", err)
 		}
 		err = pem.Encode(privatePem, &pem.Block{
 			Type:  "PRIVATE KEY",
 			Bytes: privateKeyBytes,
 		})
 		if err != nil {
-			log.Fatalln("无法写入私钥文件", err)
+			return fmt.Errorf("无法写入私钥文件: %w", err)
 		}
 		publicKeyBytes, err := x509.MarshalPKIXPublicKey(&privateKey.PublicKey)
 		if err != nil {
-			log.Fatalln("无法序列化 RSA 公钥", err)
+			return fmt.Errorf("无法序列化 RSA 公钥: %w", err)
 		}
 		err = pem.Encode(publicPem, &pem.Block{
 			Type:  "PUBLIC KEY",
 			Bytes: publicKeyBytes,
 		})
 		if err != nil {
-			log.Fatalln("无法写入公钥文件", err)
+			return fmt.Errorf("无法写入公钥文件: %w", err)
 		}
+		return nil
 	} else if err != nil {
-		log.Fatalln("无法打开私钥文件", err)
-	} else {
-		pemContent, err := os.ReadFile(privateKeyPath)
-		if err != nil {
-			log.Fatalln("无法打开私钥文件", err)
-		}
-		pemBlock, _ := pem.Decode(pemContent)
-		privateKeyI, err := x509.ParsePKCS8PrivateKey(pemBlock.Bytes)
-		if err != nil {
-			log.Fatalln("无法解析私钥文件", err)
-		}
-		util.PrivateKey = privateKeyI.(*rsa.PrivateKey)
+		return fmt.Errorf("无法打开私钥文件: %w", err)
 	}
+	pemContent, err := os.ReadFile(privateKeyPath)
+	if err != nil {
+		return fmt.Errorf("无法读取私钥文件: %w", err)
+	}
+	pemBlock, _ := pem.Decode(pemContent)
+	if pemBlock == nil {
+		return fmt.Errorf("私钥文件 %s 不是有效的 PEM 格式", privateKeyPath)
+	}
+	privateKeyI, err := x509.ParsePKCS8PrivateKey(pemBlock.Bytes)
+	if err != nil {
+		return fmt.Errorf("无法解析私钥文件: %w", err)
+	}
+	rsaKey, ok := privateKeyI.(*rsa.PrivateKey)
+	if !ok {
+		return fmt.Errorf("私钥文件 %s 不是 RSA 私钥", privateKeyPath)
+	}
+	util.PrivateKey = rsaKey
+	return nil
 }

@@ -120,7 +120,10 @@ func TestPublicKeys_DoesNotCacheUpstreamFailure(t *testing.T) {
 		},
 	}
 
-	h := NewHomeRouter(validMeta(), fake)
+	h, err := NewHomeRouter(validMeta(), fake)
+	if err != nil {
+		t.Fatalf("NewHomeRouter returned error: %v", err)
+	}
 
 	// First call: upstream fails. The handler should still return our local key
 	// but must NOT permanently cache this degraded response.
@@ -170,7 +173,10 @@ func TestPublicKeys_CachesUpstreamSuccess(t *testing.T) {
 			},
 		},
 	}
-	h := NewHomeRouter(validMeta(), fake)
+	h, err := NewHomeRouter(validMeta(), fake)
+	if err != nil {
+		t.Fatalf("NewHomeRouter returned error: %v", err)
+	}
 
 	for i := 0; i < 3; i++ {
 		w, c := newRecorderCtx()
@@ -196,7 +202,10 @@ func TestPublicKeys_ConcurrentNoRace(t *testing.T) {
 		},
 		delayPerCall: 5 * time.Millisecond,
 	}
-	h := NewHomeRouter(validMeta(), fake)
+	h, err := NewHomeRouter(validMeta(), fake)
+	if err != nil {
+		t.Fatalf("NewHomeRouter returned error: %v", err)
+	}
 
 	const goroutines = 16
 	var wg sync.WaitGroup
@@ -212,4 +221,36 @@ func TestPublicKeys_ConcurrentNoRace(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// TestNewHomeRouter_BadPem 验证当 meta.SignaturePublickey 不是有效 PEM 时，
+// NewHomeRouter 必须返回 error 而非 panic（pem.Decode 返回 nil 解引用）。
+// 修复前：构造时立即 panic on nil pointer dereference。
+// 修复后：返回 error，调用方可以优雅退出或回退。
+func TestNewHomeRouter_BadPem(t *testing.T) {
+	cases := []struct {
+		name string
+		key  string
+	}{
+		{"empty", ""},
+		{"garbage", "garbage"},
+		{"truncated", "-----BEGIN PUBLIC KEY-----\nQUFB"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("NewHomeRouter panicked on bad PEM (%q): %v", tc.key, r)
+				}
+			}()
+			meta := &dto.ServerMeta{SignaturePublickey: tc.key}
+			h, err := NewHomeRouter(meta, nil)
+			if err == nil {
+				t.Fatalf("NewHomeRouter(%q) = (%v, nil), want non-nil error", tc.key, h)
+			}
+			if h != nil {
+				t.Fatalf("NewHomeRouter(%q) returned non-nil router with error %v", tc.key, err)
+			}
+		})
+	}
 }
