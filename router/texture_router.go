@@ -106,10 +106,10 @@ func (t *textureRouterImpl) UploadTexture(c *gin.Context) {
 		return
 	}
 	modelStr := c.PostForm("model")
-	modelType := model.STEVE
-	if modelStr == "ALEX" {
-		modelType = model.ALEX
+	if modelStr == "" {
+		modelStr = string(model.STEVE)
 	}
+	modelType := model.ModelType(modelStr)
 	file, err := c.FormFile("file")
 	if err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, util.NewIllegalArgumentError(err.Error()))
