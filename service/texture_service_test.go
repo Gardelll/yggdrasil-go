@@ -18,11 +18,18 @@
 package service
 
 import (
+	"bytes"
 	"image"
 	"image/color"
+	"image/png"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"yggdrasil-go/cache"
 	"yggdrasil-go/model"
+	"yggdrasil-go/util"
 
 	"github.com/google/uuid"
 	"gorm.io/driver/sqlite"
@@ -332,5 +339,100 @@ func TestSaveTexture_ReuploadSameTexture(t *testing.T) {
 
 	if texture.Used != initialUsed {
 		t.Errorf("Expected texture.Used to remain %d after re-upload, got %d", initialUsed, texture.Used)
+	}
+}
+
+// setupTextureServiceForSSRF wires a fresh in-memory DB + token + service and
+// returns everything the SSRF tests need.
+func setupTextureServiceForSSRF(t *testing.T) (TextureService, *model.Token, uuid.UUID) {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("Failed to connect to database: %v", err)
+	}
+	if err := db.AutoMigrate(&model.User{}, &model.Texture{}); err != nil {
+		t.Fatalf("Failed to migrate database: %v", err)
+	}
+
+	userId := uuid.New()
+	user := model.User{
+		ID:            userId,
+		Email:         "ssrf@example.com",
+		Password:      "hashedpassword",
+		EmailVerified: true,
+		ProfileName:   "SSRFPlayer",
+	}
+	profile := model.NewProfile(userId, "SSRFPlayer", model.STEVE, "")
+	user.SetProfile(&profile)
+	if err := db.Create(&user).Error; err != nil {
+		t.Fatalf("Failed to create user: %v", err)
+	}
+
+	tokenCache := cache.NewIndexedCache[*model.Token](nil, "token", 10000000)
+	tokenService := NewTokenService(tokenCache)
+	textureService := NewTextureService(tokenService, db)
+	token := tokenService.AcquireToken(&user, nil, &profile)
+	return textureService, token, userId
+}
+
+// TestSetTexture_RejectsSSRFTarget guards against
+// regressing the loopback/private-IP filter on SetTexture.
+func TestSetTexture_RejectsSSRFTarget(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	textureService, token, profileId := setupTextureServiceForSSRF(t)
+
+	err := textureService.SetTexture(token.AccessToken, profileId, srv.URL+"/skin.png", "SKIN", nil)
+	if err == nil {
+		t.Fatal("expected SetTexture to reject loopback URL, got nil error")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "blocked") &&
+		!strings.Contains(strings.ToLower(err.Error()), "host") {
+		t.Errorf("expected SSRF-related error, got %v", err)
+	}
+	if atomic.LoadInt32(&hits) != 0 {
+		t.Errorf("expected SSRF mock to receive 0 requests, got %d", atomic.LoadInt32(&hits))
+	}
+}
+
+// TestSetTexture_RejectsNonHTTPScheme verifies file:// and similar schemes are blocked.
+func TestSetTexture_RejectsNonHTTPScheme(t *testing.T) {
+	textureService, token, profileId := setupTextureServiceForSSRF(t)
+	err := textureService.SetTexture(token.AccessToken, profileId, "file:///etc/passwd", "SKIN", nil)
+	if err == nil {
+		t.Fatal("expected SetTexture to reject file:// URL, got nil error")
+	}
+}
+
+// TestSetTexture_AllowsLegitimateURL verifies SSRF guard does not break the
+// happy path. We re-enable loopback by overriding the IsHostBlocked hook so
+// httptest.NewServer (always 127.0.0.1) is reachable.
+func TestSetTexture_AllowsLegitimateURL(t *testing.T) {
+	// Serve a real PNG so the texture pipeline accepts it.
+	pngBuf := bytes.Buffer{}
+	if err := png.Encode(&pngBuf, createTestImage(64, 64, 10, 20, 30)); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	body := pngBuf.Bytes()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("Content-Length", "")
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+
+	// Permit loopback for this test only.
+	orig := util.IsHostBlocked
+	util.IsHostBlocked = func(host string) bool { return false }
+	t.Cleanup(func() { util.IsHostBlocked = orig })
+
+	textureService, token, profileId := setupTextureServiceForSSRF(t)
+	if err := textureService.SetTexture(token.AccessToken, profileId, srv.URL+"/skin.png", "SKIN", nil); err != nil {
+		t.Fatalf("expected SetTexture to succeed for legitimate URL, got %v", err)
 	}
 }

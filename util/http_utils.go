@@ -23,12 +23,136 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"golang.org/x/net/proxy"
 )
+
+// blockedCIDRs lists IP ranges that must never be reached by outbound requests
+// initiated from user-supplied URLs (SSRF protection).
+var blockedCIDRs = func() []*net.IPNet {
+	cidrs := []string{
+		"127.0.0.0/8",
+		"10.0.0.0/8",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"169.254.0.0/16",
+		"0.0.0.0/8",
+		"::1/128",
+		"fc00::/7",
+		"fe80::/10",
+	}
+	nets := make([]*net.IPNet, 0, len(cidrs))
+	for _, c := range cidrs {
+		_, n, err := net.ParseCIDR(c)
+		if err == nil {
+			nets = append(nets, n)
+		}
+	}
+	return nets
+}()
+
+// blockedHostnames is a lower-cased blacklist of literal host names that should
+// never be resolved for outbound, user-controlled requests.
+var blockedHostnames = map[string]struct{}{
+	"localhost":    {},
+	"ip6-localhost": {},
+	"ip6-loopback": {},
+}
+
+// IsHostBlocked reports whether host (a hostname or IP literal, optionally
+// wrapped in brackets) should be rejected for outbound, user-controlled
+// HTTP requests because it points at loopback, link-local, or private space.
+//
+// It is exposed as a package variable so tests can substitute a permissive
+// implementation when they need to talk to httptest.NewServer (which always
+// binds to 127.0.0.1).
+var IsHostBlocked = func(host string) bool {
+	if host == "" {
+		return true
+	}
+	host = strings.TrimSpace(host)
+	// Strip IPv6 brackets.
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	lower := strings.ToLower(host)
+	if _, ok := blockedHostnames[lower]; ok {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ipBlocked(ip)
+	}
+	// Resolve hostname; reject if any returned address is blocked.
+	addrs, err := net.LookupIP(host)
+	if err != nil || len(addrs) == 0 {
+		// If resolution fails we let the request proceed and surface the
+		// transport-level error to the caller. We deliberately do NOT treat
+		// resolution failure as blocked: legitimate DNS hiccups should not be
+		// reported as SSRF.
+		return false
+	}
+	for _, ip := range addrs {
+		if ipBlocked(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func ipBlocked(ip net.IP) bool {
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	for _, n := range blockedCIDRs {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// SafeOutboundHTTPClient returns an *http.Client suitable for fetching
+// user-supplied URLs. It enforces a request timeout so callers cannot stall
+// the server indefinitely. Scheme/host validation must be performed separately
+// via ValidateOutboundURL.
+func SafeOutboundHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	return &http.Client{Timeout: timeout}
+}
+
+// ValidateOutboundURL parses raw and returns the parsed URL after rejecting
+// non-http(s) schemes and hosts resolving to loopback/private/link-local
+// address space. Returns a YggdrasilError suitable for direct propagation.
+func ValidateOutboundURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		e := NewIllegalArgumentError("Invalid URL: " + err.Error())
+		return nil, &e
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		e := NewIllegalArgumentError("Only http(s) URLs are allowed")
+		return nil, &e
+	}
+	host := u.Hostname()
+	if host == "" {
+		e := NewIllegalArgumentError("URL missing host")
+		return nil, &e
+	}
+	if IsHostBlocked(host) {
+		e := NewIllegalArgumentError("Refusing to fetch from blocked host")
+		return nil, &e
+	}
+	return u, nil
+}
 
 // HTTPResponse represents a generic HTTP response with raw body
 type HTTPResponse struct {

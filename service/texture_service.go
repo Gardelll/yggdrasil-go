@@ -19,6 +19,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"image"
@@ -26,8 +27,8 @@ import (
 	"image/png"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
+	"time"
 	"yggdrasil-go/model"
 	"yggdrasil-go/util"
 )
@@ -78,11 +79,18 @@ func (t *textureServiceImpl) SetTexture(accessToken string, profileId uuid.UUID,
 	if err := t.db.First(&user, profileId).Error; err != nil {
 		return util.NewForbiddenOperationError(util.MessageProfileNotFound)
 	}
-	skinDownloadUrl, err := url.Parse(skinUrl)
+	skinDownloadUrl, err := util.ValidateOutboundURL(skinUrl)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, skinDownloadUrl.String(), nil)
 	if err != nil {
 		return util.NewIllegalArgumentError("Invalid skin url: " + err.Error())
 	}
-	response, err := http.Get(skinDownloadUrl.String())
+	client := util.SafeOutboundHTTPClient(10 * time.Second)
+	response, err := client.Do(req)
 	if err != nil {
 		return err
 	}
