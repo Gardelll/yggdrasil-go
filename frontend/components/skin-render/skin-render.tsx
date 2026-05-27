@@ -49,6 +49,22 @@ function PlayerModel(props: { skinUrl: string, capeUrl?: string, slim?: boolean 
         [skinTexture, capeTexture, version, slim]
     );
 
+    React.useEffect(() => {
+        return () => {
+            playerModel.traverse(obj => {
+                if (obj instanceof THREE.Mesh) {
+                    obj.geometry?.dispose();
+                    const material = obj.material;
+                    if (Array.isArray(material)) {
+                        material.forEach(m => m.dispose());
+                    } else {
+                        material?.dispose();
+                    }
+                }
+            });
+        };
+    }, [playerModel]);
+
     useFrame((_state, delta) => {
         playerModel.rotation.y += delta * 0.7;
     });
