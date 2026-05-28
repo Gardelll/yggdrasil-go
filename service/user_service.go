@@ -144,9 +144,19 @@ func (u *userServiceImpl) Register(ctx context.Context, username, password, prof
 		return nil, err
 	}
 
-	// Only send verification email if SMTP is enabled
+	// Only send verification email if SMTP is enabled.
+	//
+	// 历史上这里写的是 `_ = u.SendEmail(...)`，把发信失败完全吞掉。这放
+	// 大了两类很常见的运维坑：(a) 模板里引用了不存在的字段（例如旧版
+	// templates/email_*.html 用 {{.ServerName}}/{{.SkinRootUrl}} 而早期
+	// 模板上下文里没有这些字段），(b) SMTP 配错（认证 / TLS / 转发）。
+	// 用户被卡在 EmailVerified=false 而日志里没有任何线索。
+	// Register 仍然成功——账号已经入库，发信失败是运维问题不是注册问题
+	// ——但必须把错误打到 log，让运营方第一次撞墙时就能看见。
 	if u.regTokenService.IsSmtpEnabled() {
-		_ = u.SendEmail(user.Email, RegisterToken, ip)
+		if err := u.SendEmail(user.Email, RegisterToken, ip); err != nil {
+			log.Printf("Register: SendEmail failed for %s: %v", user.Email, err)
+		}
 	}
 
 	response := user.ToResponse()
@@ -535,9 +545,14 @@ func (u *userServiceImpl) allowUser(username string) bool {
 // cannot bypass the per-username limiter by rotating usernames. The burst is
 // generous enough to accommodate legitimate users behind shared NATs while
 // still cutting off bcrypt-amplified credential-stuffing floods.
+//
+// 当 c.ClientIP() 因为反向代理 / TrustedProxies 配置异常返回空串时，
+// 不再直接放行——那样攻击者只要让上游抹掉真实 IP 头就能整桶绕过限流。
+// 改成回落到共用桶 "ip:unknown"，仍然受 0.5/10 的速率约束，对正常请求
+// 影响极小，对滥用是一道兜底闸。
 func (u *userServiceImpl) allowIP(ip string) bool {
 	if ip == "" {
-		return true
+		ip = "unknown"
 	}
 	return u.allow("ip:"+ip, 0.5, 10)
 }

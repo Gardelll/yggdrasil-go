@@ -18,9 +18,11 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -625,6 +627,74 @@ func TestGenKeyPairRecoversFromPanicWithoutHanging(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for keyPairCh after panic; goroutine exited and orphaned the channel")
+	}
+}
+
+// TestRegisterLogsSendEmailFailures guards against a silent-failure pattern:
+// Register used to invoke `_ = u.SendEmail(...)`, discarding any error. That
+// meant that misconfigured SMTP (bad host, unauthenticated server expecting
+// auth, broken templates referencing fields that don't exist on the template
+// data, etc.) would silently leave the user stuck at EmailVerified=false
+// with no operational signal. The pre-existing-and-still-broken bundled
+// templates referencing {{.ServerName}} were the original motivating case.
+//
+// The fix replaces the discard with a log call so operators can spot the
+// breakage at first use instead of having to attach a debugger.
+func TestRegisterLogsSendEmailFailures(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("Failed to connect to database: %v", err)
+	}
+	if err := db.AutoMigrate(&model.User{}); err != nil {
+		t.Fatalf("Failed to migrate database: %v", err)
+	}
+
+	// Bogus template guarantees SendTokenEmail fails at template.Execute time,
+	// well before any SMTP connection — so the test does not need a fake SMTP
+	// server and runs hermetically.
+	smtpConfig := &SmtpConfig{
+		Enabled:               true,
+		SmtpServer:            "localhost",
+		SmtpPort:              25,
+		EmailFrom:             "test@example.com",
+		TitlePrefix:           "[Test]",
+		RegisterTemplate:      "broken: {{.DoesNotExist}}",
+		ResetPasswordTemplate: "Reset {{.AccessToken}}",
+	}
+	regTokenCache := cache.NewCache[model.RegToken](nil, "reg_token", 10000000)
+	regTokenService := NewRegTokenService(regTokenCache, smtpConfig)
+	tokenCache := cache.NewIndexedCache[*model.Token](nil, "token", 10000000)
+	tokenService := NewTokenService(tokenCache)
+	profileKeyCache := cache.NewCache[*dto.ProfileKeyPair](nil, "profile_key", 10000)
+	userService := NewUserService(tokenService, regTokenService, db, profileKeyCache, nil, false)
+
+	// Capture stdlib log output.
+	var buf bytes.Buffer
+	origOut := log.Writer()
+	origFlags := log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	defer func() {
+		log.SetOutput(origOut)
+		log.SetFlags(origFlags)
+	}()
+
+	// Register must still succeed (user row is created); the email failure
+	// is an operational concern, not a registration-blocking error.
+	if _, err := userService.Register(context.Background(),
+		"verbose@example.com", "password123", "VerboseUser", "127.0.0.1"); err != nil {
+		t.Fatalf("Register returned error: %v", err)
+	}
+
+	logged := buf.String()
+	if logged == "" {
+		t.Fatal("Register silently swallowed SendEmail failure (log was empty); the email pipeline should announce its own breakage")
+	}
+	if !strings.Contains(logged, "SendEmail") && !strings.Contains(logged, "send") {
+		t.Errorf("log output did not mention the email send path; got: %q", logged)
+	}
+	if !strings.Contains(logged, "DoesNotExist") {
+		t.Errorf("log output did not surface the underlying template error; got: %q", logged)
 	}
 }
 
