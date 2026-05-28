@@ -160,9 +160,7 @@ func TestSafeOutboundHTTPClient_RejectsRedirectToBlockedAddress(t *testing.T) {
 	// reject). The redirect-time check in CheckRedirect must NOT consult
 	// IsHostBlocked; it must use ipBlocked directly so it cannot be
 	// silently disabled from test code.
-	orig := IsHostBlocked
-	IsHostBlocked = func(string) bool { return false }
-	defer func() { IsHostBlocked = orig }()
+	defer SetHostBlockerForTest(func(string) bool { return false })()
 
 	client := SafeOutboundHTTPClient(5 * time.Second)
 	resp, err := client.Get(public.URL + "/start")
@@ -185,9 +183,7 @@ func TestSafeOutboundHTTPClient_RejectsRedirectToBlockedAddress(t *testing.T) {
 func TestSafeOutboundHTTPClient_RejectsDialToBlockedIP(t *testing.T) {
 	// Pick a hostname that DNS resolves to a loopback (covered by ipBlocked).
 	// localhost is the standard portable choice.
-	orig := IsHostBlocked
-	IsHostBlocked = func(string) bool { return false }
-	defer func() { IsHostBlocked = orig }()
+	defer SetHostBlockerForTest(func(string) bool { return false })()
 
 	client := SafeOutboundHTTPClient(2 * time.Second)
 	_, err := client.Get("http://localhost:1/will-never-connect")

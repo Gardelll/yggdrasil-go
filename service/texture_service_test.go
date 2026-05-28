@@ -543,14 +543,8 @@ func TestSetTexture_AllowsLegitimateURL(t *testing.T) {
 	// Permit loopback for this test only — must override BOTH the entry
 	// hostname check and the transport-level dial/redirect IP check, since
 	// the SSRF dial guard refuses 127.0.0.1 by default.
-	origHost := util.IsHostBlocked
-	origAddr := util.IsAddrBlocked
-	util.IsHostBlocked = func(host string) bool { return false }
-	util.IsAddrBlocked = func(net.IP) bool { return false }
-	t.Cleanup(func() {
-		util.IsHostBlocked = origHost
-		util.IsAddrBlocked = origAddr
-	})
+	t.Cleanup(util.SetHostBlockerForTest(func(string) bool { return false }))
+	t.Cleanup(util.SetAddrBlockerForTest(func(net.IP) bool { return false }))
 
 	textureService, token, profileId := setupTextureServiceForSSRF(t)
 	if err := textureService.SetTexture(token.AccessToken, profileId, srv.URL+"/skin.png", "SKIN", nil); err != nil {
@@ -630,14 +624,8 @@ func TestSetTexture_PersistsToTokenCache(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	origHost := util.IsHostBlocked
-	origAddr := util.IsAddrBlocked
-	util.IsHostBlocked = func(host string) bool { return false }
-	util.IsAddrBlocked = func(net.IP) bool { return false }
-	t.Cleanup(func() {
-		util.IsHostBlocked = origHost
-		util.IsAddrBlocked = origAddr
-	})
+	t.Cleanup(util.SetHostBlockerForTest(func(string) bool { return false }))
+	t.Cleanup(util.SetAddrBlockerForTest(func(net.IP) bool { return false }))
 
 	textureService, tokenService, token, user := setupTextureServiceWithRedisLikeCache(t)
 	if err := textureService.SetTexture(token.AccessToken, user.ID, srv.URL+"/skin.png", "SKIN", nil); err != nil {

@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/proxy"
@@ -64,14 +65,11 @@ var blockedHostnames = map[string]struct{}{
 	"ip6-loopback": {},
 }
 
-// IsHostBlocked reports whether host (a hostname or IP literal, optionally
-// wrapped in brackets) should be rejected for outbound, user-controlled
-// HTTP requests because it points at loopback, link-local, or private space.
-//
-// It is exposed as a package variable so tests can substitute a permissive
-// implementation when they need to talk to httptest.NewServer (which always
-// binds to 127.0.0.1).
-var IsHostBlocked = func(host string) bool {
+// defaultIsHostBlocked is the production policy for entry-level URL validation.
+// 通过 hook 间接调用而非裸 var，避免测试在并发场景里覆盖全局函数变量造成
+// `go test -race` 报告 data race（DialContext / CheckRedirect 与测试 goroutine
+// 同时读写同一 var）。
+func defaultIsHostBlocked(host string) bool {
 	if host == "" {
 		return true
 	}
@@ -117,12 +115,53 @@ func ipBlocked(ip net.IP) bool {
 	return false
 }
 
+// hostBlockerHook / addrBlockerHook 持有 SSRF 校验函数，通过 atomic.Pointer
+// 包装，使测试可在不引入数据竞争的前提下替换策略。生产代码永远不应改写它们。
+var (
+	hostBlockerHook atomic.Pointer[func(string) bool]
+	addrBlockerHook atomic.Pointer[func(net.IP) bool]
+)
+
+func init() {
+	hb := func(host string) bool { return defaultIsHostBlocked(host) }
+	ab := func(ip net.IP) bool { return ipBlocked(ip) }
+	hostBlockerHook.Store(&hb)
+	addrBlockerHook.Store(&ab)
+}
+
+// IsHostBlocked reports whether host (a hostname or IP literal, optionally
+// wrapped in brackets) should be rejected for outbound, user-controlled
+// HTTP requests because it points at loopback, link-local, or private space.
+func IsHostBlocked(host string) bool {
+	return (*hostBlockerHook.Load())(host)
+}
+
 // IsAddrBlocked reports whether an IP address resolved at dial time or
-// redirect time should be refused. It is the separate hook used by the
-// transport-level SSRF guards (DialContext / CheckRedirect) so that tests
-// targeting the entry-level IsHostBlocked do not silently disable the
-// deeper checks. Production callers should leave the default in place.
-var IsAddrBlocked = func(ip net.IP) bool { return ipBlocked(ip) }
+// redirect time should be refused. Separate hook from IsHostBlocked so
+// tests targeting the entry-level check do not silently disable the
+// deeper checks.
+func IsAddrBlocked(ip net.IP) bool {
+	return (*addrBlockerHook.Load())(ip)
+}
+
+// SetHostBlockerForTest atomically replaces the entry-level host blocker and
+// returns a function that restores the previous value. Test-only helper —
+// production callers must not invoke this. The atomic.Pointer indirection
+// keeps `go test -race` clean even when the dial goroutine concurrently
+// reads through IsHostBlocked.
+func SetHostBlockerForTest(fn func(string) bool) (restore func()) {
+	prev := hostBlockerHook.Load()
+	hostBlockerHook.Store(&fn)
+	return func() { hostBlockerHook.Store(prev) }
+}
+
+// SetAddrBlockerForTest is the test counterpart for IsAddrBlocked. Same
+// constraints as SetHostBlockerForTest.
+func SetAddrBlockerForTest(fn func(net.IP) bool) (restore func()) {
+	prev := addrBlockerHook.Load()
+	addrBlockerHook.Store(&fn)
+	return func() { addrBlockerHook.Store(prev) }
+}
 
 // SafeOutboundHTTPClient returns an *http.Client suitable for fetching
 // user-supplied URLs. In addition to a request timeout it installs two SSRF
@@ -180,10 +219,23 @@ func SafeOutboundHTTPClient(timeout time.Duration) *http.Client {
 				return nil, fmt.Errorf("blocked outbound dial: %s resolves to %s", host, ip)
 			}
 		}
-		// Dial the first resolved IP directly to ensure the connection
-		// targets exactly the address we just verified (avoids a TOCTOU
-		// where a third resolution differs from ours).
-		return baseDialer.DialContext(ctx, network, net.JoinHostPort(ips[0].String(), port))
+		// 在已通过 SSRF 校验的 IP 集合内逐个尝试，恢复 net.Dialer 默认的
+		// happy-eyeballs/双栈回退行为：只用 ips[0] 时一旦它是 IPv6 而本机
+		// 出口不通就会立刻报错，旧的 http.Get 在同样的 URL 上能成功。
+		// 为防 TOCTOU 这里仍直连已验证的 IP，不重新解析。
+		var lastErr error
+		for _, ip := range ips {
+			conn, dialErr := baseDialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+			// 上下文取消（用户超时）立即退出，不必继续尝试。
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		}
+		return nil, lastErr
 	}
 
 	return &http.Client{
