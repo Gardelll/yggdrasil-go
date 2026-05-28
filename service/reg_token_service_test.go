@@ -19,7 +19,11 @@ package service
 
 import (
 	"bufio"
+	"io"
+	"mime/quotedprintable"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -27,6 +31,28 @@ import (
 	"yggdrasil-go/cache"
 	"yggdrasil-go/model"
 )
+
+// decodeQuotedPrintableBody returns the body portion of a fake-SMTP captured
+// message (everything after the first blank line) with quoted-printable soft
+// line breaks and "=XX" escapes decoded back into the literal bytes the
+// recipient would actually see. Without this, assertions like
+// strings.Contains(body, "My Yggdrasil") fail because go-mail's default
+// Content-Transfer-Encoding wraps lines as `My =\n` and re-encodes `=` as
+// `=3D` — both invisible to a real reader.
+func decodeQuotedPrintableBody(t *testing.T, raw string) string {
+	t.Helper()
+	idx := strings.Index(raw, "\n\n")
+	body := raw
+	if idx >= 0 {
+		body = raw[idx+2:]
+	}
+	r := quotedprintable.NewReader(strings.NewReader(body))
+	decoded, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("decode quoted-printable: %v", err)
+	}
+	return string(decoded)
+}
 
 // startFakeSMTPServer 启动一个最小化的、不支持 AUTH/STARTTLS 的 SMTP 服务器，
 // 用于覆盖 reg_token_service 与本地纯文本中继互操作的回归测试。
@@ -314,6 +340,112 @@ func TestSendTokenEmailWorksAgainstNoAuthSMTPServer(t *testing.T) {
 	}
 	if !strings.Contains(received[0], "TOKEN=") {
 		t.Errorf("delivered message missing TOKEN= line, got: %q", received[0])
+	}
+}
+
+// TestSendTokenEmailRendersServerNameAndSkinRootUrl covers a real-world break:
+// the shipped templates under templates/email_*.html reference {{.ServerName}}
+// and {{.SkinRootUrl}}, but SendTokenEmail used to pass a bare model.RegToken
+// (which only has CreatedAt/AccessToken/Email/Type) as template data. Result:
+// any operator who left the default register_template_file / reset_password_template_file
+// pointing at the bundled HTML hit `template: ... can't evaluate field ServerName
+// in type model.RegToken`. Register also swallowed the error, so the breakage
+// was invisible — users just got stuck at EmailVerified=false with no signal.
+//
+// The fix wires ServerName / SkinRootUrl through SmtpConfig and exposes them
+// on the template data struct alongside AccessToken / Email.
+func TestSendTokenEmailRendersServerNameAndSkinRootUrl(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		received []string
+	)
+	addr, port, stop := startFakeSMTPServer(t, &received, &mu)
+	defer stop()
+
+	tokenCache := cache.NewCache[model.RegToken](nil, "reg_token_test", 1024)
+	svc := NewRegTokenService(tokenCache, &SmtpConfig{
+		Enabled:               true,
+		SmtpServer:            addr,
+		SmtpPort:              port,
+		SmtpSsl:               false,
+		EmailFrom:             "noreply@example.com",
+		TitlePrefix:           "[Test]",
+		ServerName:            "My Yggdrasil",
+		SkinRootUrl:           "https://auth.example.com",
+		RegisterTemplate:      `SRV={{.ServerName}};URL={{.SkinRootUrl}};TOK={{.AccessToken}};MAIL={{.Email}}`,
+		ResetPasswordTemplate: `RESET={{.AccessToken}}`,
+	})
+
+	if err := svc.SendTokenEmail(RegisterToken, "alice@example.com"); err != nil {
+		t.Fatalf("SendTokenEmail returned error: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) == 0 {
+		t.Fatal("fake SMTP server did not receive any message")
+	}
+	body := decodeQuotedPrintableBody(t, received[0])
+
+	for _, want := range []string{
+		"SRV=My Yggdrasil",
+		"URL=https://auth.example.com",
+		"MAIL=alice@example.com",
+		"TOK=", // the random token itself
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("delivered message missing %q, got: %q", want, body)
+		}
+	}
+}
+
+// TestSendTokenEmailRendersBundledRegisterTemplate is an integration-flavored
+// regression test that loads the actual templates/email_register.html the
+// project ships with and verifies SendTokenEmail can render it end-to-end.
+// Without the ServerName/SkinRootUrl wiring this test fails at template
+// execution time with `can't evaluate field ServerName in type model.RegToken`.
+func TestSendTokenEmailRendersBundledRegisterTemplate(t *testing.T) {
+	tplBytes, err := os.ReadFile(filepath.Join("..", "templates", "email_register.html"))
+	if err != nil {
+		t.Fatalf("read bundled template: %v", err)
+	}
+
+	var (
+		mu       sync.Mutex
+		received []string
+	)
+	addr, port, stop := startFakeSMTPServer(t, &received, &mu)
+	defer stop()
+
+	tokenCache := cache.NewCache[model.RegToken](nil, "reg_token_test", 1024)
+	svc := NewRegTokenService(tokenCache, &SmtpConfig{
+		Enabled:               true,
+		SmtpServer:            addr,
+		SmtpPort:              port,
+		EmailFrom:             "noreply@example.com",
+		TitlePrefix:           "[Test]",
+		ServerName:            "My Yggdrasil",
+		SkinRootUrl:           "https://auth.example.com",
+		RegisterTemplate:      string(tplBytes),
+		ResetPasswordTemplate: `unused`,
+	})
+
+	if err := svc.SendTokenEmail(RegisterToken, "alice@example.com"); err != nil {
+		t.Fatalf("SendTokenEmail with bundled template returned error: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) == 0 {
+		t.Fatal("fake SMTP server did not receive any message")
+	}
+	body := decodeQuotedPrintableBody(t, received[0])
+
+	if !strings.Contains(body, "在 My Yggdrasil 申请创建账户") {
+		t.Errorf("bundled register template did not render ServerName; body=%q", body)
+	}
+	if !strings.Contains(body, "https://auth.example.com/profile/#emailVerifyToken=") {
+		t.Errorf("bundled register template did not render SkinRootUrl+AccessToken link; body=%q", body)
 	}
 }
 

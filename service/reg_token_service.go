@@ -23,15 +23,15 @@ import (
 	"github.com/wneessen/go-mail"
 	"regexp"
 	"text/template"
-	"time"
 	"yggdrasil-go/cache"
 	"yggdrasil-go/model"
 	"yggdrasil-go/util"
 )
 
-// regTokenTTL 与 model.RegToken.IsValid 中的过期窗口保持一致，
-// 防止缓存条目无 TTL 永久驻留导致 Redis 键空间无界增长 / Memory LRU 被过期 entry 占满。
-const regTokenTTL = 10 * time.Minute
+// regTokenTTL 直接引用 model.RegTokenTTL 作为单一来源——之前在这里硬编码
+// 10*time.Minute、IsValid 里又硬编码一份，任何一边偷偷改了都会让两边静默
+// 漂移（缓存已驱逐但 IsValid 仍说有效 / 反过来）。
+const regTokenTTL = model.RegTokenTTL
 
 type RegTokenService interface {
 	SendTokenEmail(tokenType RegTokenType, email string) error
@@ -60,6 +60,32 @@ type SmtpConfig struct {
 	TitlePrefix           string
 	RegisterTemplate      string
 	ResetPasswordTemplate string
+	// ServerName 与 SkinRootUrl 透传到模板渲染上下文，使运营方可以在邮件
+	// 文案中写 {{.ServerName}} / {{.SkinRootUrl}}（templates/email_*.html
+	// 就是这么用的）。修复前模板只能拿到 model.RegToken 的字段，渲染会
+	// 在 Execute 阶段以 "can't evaluate field ServerName in type
+	// model.RegToken" 失败，而 Register 又会把这个错误静默丢掉。
+	ServerName  string
+	SkinRootUrl string
+}
+
+// emailTemplateData 是 RegisterTemplate / ResetPasswordTemplate 的渲染上下文。
+// 字段名故意与既有 templates/email_*.html 中的 {{.AccessToken}} /
+// {{.Email}} / {{.ServerName}} / {{.SkinRootUrl}} 保持一致，新增字段时请
+// 同步更新 docs 与默认模板，以免运营方误用未注入的字段而被静默截断。
+//
+// CreatedAt / Type 是为了向下兼容：早期版本的渲染上下文是裸的 model.RegToken，
+// 运营方的自定义模板里可能引用了 {{.CreatedAt}}（有效期文案）或 {{.Type}}。
+// 升级后若把字段去掉，template.Execute 会以 "can't evaluate field" 失败，
+// SendTokenEmail 把错误回传到 Register/SendEmail 入口，HTTP 端点立即 500。
+// 这里继续暴露这两个字段，让现存模板不至于被破坏。
+type emailTemplateData struct {
+	AccessToken string
+	Email       string
+	CreatedAt   int64
+	Type        uint
+	ServerName  string
+	SkinRootUrl string
 }
 
 type regTokenServiceImpl struct {
@@ -72,6 +98,8 @@ type regTokenServiceImpl struct {
 	smtpPassword          string
 	emailFrom             string
 	titlePrefix           string
+	serverName            string
+	skinRootUrl           string
 	registerTemplate      *template.Template
 	resetPasswordTemplate *template.Template
 }
@@ -100,6 +128,8 @@ func NewRegTokenService(tokenCache cache.Cache[model.RegToken], smtpCfg *SmtpCon
 		smtpPassword:          smtpCfg.SmtpPassword,
 		emailFrom:             smtpCfg.EmailFrom,
 		titlePrefix:           smtpCfg.TitlePrefix,
+		serverName:            smtpCfg.ServerName,
+		skinRootUrl:           smtpCfg.SkinRootUrl,
 		registerTemplate:      template.Must(template.New("register").Parse(registerTemplate)),
 		resetPasswordTemplate: template.Must(template.New("resetPassword").Parse(resetPasswordTemplate)),
 	}
@@ -116,18 +146,27 @@ func (r *regTokenServiceImpl) SendTokenEmail(tokenType RegTokenType, email strin
 	token.Type = uint(tokenType)
 	_ = r.tokenCache.Set(token.AccessToken, token, regTokenTTL)
 
+	data := emailTemplateData{
+		AccessToken: token.AccessToken,
+		Email:       token.Email,
+		CreatedAt:   token.CreatedAt,
+		Type:        token.Type,
+		ServerName:  r.serverName,
+		SkinRootUrl: r.skinRootUrl,
+	}
+
 	var subject, body string
 	buf := bytes.Buffer{}
 	switch tokenType {
 	case RegisterToken:
 		subject = fmt.Sprintf("%s 注册验证码", r.titlePrefix)
-		if err := r.registerTemplate.Execute(&buf, token); err != nil {
+		if err := r.registerTemplate.Execute(&buf, data); err != nil {
 			return fmt.Errorf("execute registerTemplate error: %v", err)
 		}
 		body = buf.String()
 	case ResetPasswordToken:
 		subject = fmt.Sprintf("%s 重置密码验证码", r.titlePrefix)
-		if err := r.resetPasswordTemplate.Execute(&buf, token); err != nil {
+		if err := r.resetPasswordTemplate.Execute(&buf, data); err != nil {
 			return fmt.Errorf("execute resetPasswordTemplate error: %v", err)
 		}
 		body = buf.String()

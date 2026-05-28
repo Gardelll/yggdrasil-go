@@ -22,6 +22,10 @@ import (
 	"yggdrasil-go/util"
 )
 
+// RegTokenTTL 是注册/重置邮箱令牌的有效期。service 层缓存 TTL 与 IsValid 的
+// 过期判定都从这里取，避免两个常量在不同文件硬编码各自漂移。
+const RegTokenTTL = 10 * time.Minute
+
 type RegToken struct {
 	CreatedAt   int64  `json:"created_at"`
 	AccessToken string `json:"access_token"`
@@ -41,5 +45,5 @@ func NewRegToken(email string) (this RegToken) {
 
 func (t *RegToken) IsValid() bool {
 	d := time.Now().Sub(time.UnixMilli(t.CreatedAt))
-	return d < 10*time.Minute
+	return d < RegTokenTTL
 }

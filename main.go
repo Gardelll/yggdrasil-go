@@ -247,6 +247,8 @@ func main() {
 		TitlePrefix:           smtpCfg.TitlePrefix,
 		RegisterTemplate:      registerTemplate,
 		ResetPasswordTemplate: resetPasswordTemplate,
+		ServerName:            meta.ServerName,
+		SkinRootUrl:           meta.SkinRootUrl,
 	}
 
 	// Initialize upstream service
