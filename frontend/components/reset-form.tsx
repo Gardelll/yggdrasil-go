@@ -76,6 +76,11 @@ export default function ResetForm() {
         } else {
           toast.error('网络错误:' + e.message)
         }
+        // 发送失败必须立即释放按钮 / 清掉倒计时，否则用户被锁在 60s
+        // 假性等待里、按钮 UI 与成功态完全相同，会误以为邮件已发出。
+        clearInterval(timerRef.current)
+        setSubmitting(false)
+        setCountdown(0)
       })
   }
 

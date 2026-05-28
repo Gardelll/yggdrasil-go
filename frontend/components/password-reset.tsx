@@ -22,10 +22,9 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 // Card wrapper provided by AuthLayout
-import { Eye, EyeOff, Loader2 } from 'lucide-react'
+import { CheckCircle2, Eye, EyeOff, Loader2 } from 'lucide-react'
 import { SubmitHandler, useForm } from 'react-hook-form'
 import axios from 'axios'
-import { toast } from 'sonner'
 import { useRouter } from 'next/navigation'
 
 type Inputs = {
@@ -33,17 +32,47 @@ type Inputs = {
   password: string
 }
 
+// Reset password 是从邮件链接打开的表单。和 verify-email 一样：用户可能
+// 在邮件客户端 ↔ 浏览器之间切窗口，瞬时 toast 极容易被错过。所以这里把
+// 关键结果（成功/失败）放在页面里持久显示：
+//   - 成功 → 替换整个表单为可见的成功卡片 + 倒计时跳登录 + "立即去登录"按钮
+//   - 失败 → 在表单上方挂一个常驻 banner，等用户下次提交才清掉（不依赖
+//     toast 的自动消失定时器）
+const SUCCESS_AUTO_REDIRECT_SECONDS = 5
+
+type Status =
+  | { kind: 'idle' }
+  | { kind: 'submitting' }
+  | { kind: 'success' }
+  | { kind: 'error'; message: string }
+
 function PasswordReset() {
   const router = useRouter()
   const { register, handleSubmit, formState: { errors } } = useForm<Inputs>()
-  const [submitting, setSubmitting] = React.useState(false)
+  const [status, setStatus] = React.useState<Status>({ kind: 'idle' })
+  const [countdown, setCountdown] = React.useState(SUCCESS_AUTO_REDIRECT_SECONDS)
+
+  // Auto-redirect with visible countdown after successful reset.
+  React.useEffect(() => {
+    if (status.kind !== 'success') return
+    if (countdown <= 0) {
+      router.replace('/login/')
+      return
+    }
+    const id = setTimeout(() => setCountdown(c => c - 1), 1000)
+    return () => clearTimeout(id)
+  }, [status.kind, countdown, router])
 
   const onSubmit: SubmitHandler<Inputs> = data => {
-    setSubmitting(true)
-    const hash = window.location.hash
+    // 服务端 VerifyToken 一次消费即移除：用户在密码框按回车后再点提交，
+    // 或者快速双击，都会让两次 POST 中第二次拿到 'invalid token'，并把
+    // 已经成功的状态翻成 error。按钮的 disabled 防不住键盘 Enter，必须
+    // 在入口拦截一次。
+    if (status.kind === 'submitting') return
+    setStatus({ kind: 'submitting' })
+    const hash = typeof window === 'undefined' ? '' : window.location.hash
     if (!hash) {
-      setSubmitting(false)
-      toast.error('链接失效，请重新打开')
+      setStatus({ kind: 'error', message: '链接失效，请重新打开邮件中的链接' })
       return
     }
     const params = new URLSearchParams(hash.substring(1))
@@ -53,19 +82,18 @@ function PasswordReset() {
       accessToken: params.get('passwordResetToken'),
     })
       .then(() => {
-        toast.success('重置成功')
-        router.replace('/login/')
+        setStatus({ kind: 'success' })
       })
       .catch(e => {
         const response = e.response
+        let message: string
         if (response && response.status >= 400 && response.status < 500) {
-          let errorMessage = response.data.errorMessage ?? response.data
-          toast.error('重置失败: ' + errorMessage)
+          message = response.data?.errorMessage ?? String(response.data ?? '重置失败')
         } else {
-          toast.error('网络错误:' + e.message)
+          message = '网络错误: ' + (e.message ?? '未知错误')
         }
+        setStatus({ kind: 'error', message })
       })
-      .finally(() => setSubmitting(false))
   }
 
   const [showPassword, setShowPassword] = React.useState(false)
@@ -76,9 +104,35 @@ function PasswordReset() {
 
   const toLogin = () => router.replace('/login/')
 
+  if (status.kind === 'success') {
+    return (
+      <div className="flex flex-col items-center justify-center gap-4 py-8 px-4 text-center">
+        <CheckCircle2 className="h-12 w-12 text-green-600" aria-hidden />
+        <h2 className="text-xl font-semibold">密码重置成功</h2>
+        <p className="text-sm text-muted-foreground">
+          请使用新密码登录。
+          {countdown > 0 ? ` ${countdown} 秒后自动跳转到登录页。` : ' 正在跳转…'}
+        </p>
+        <Button onClick={toLogin}>立即去登录</Button>
+      </div>
+    )
+  }
+
+  const submitting = status.kind === 'submitting'
+  const errorMessage = status.kind === 'error' ? status.message : null
+
   return (
       <div>
         <h2 className="text-xl font-semibold mb-6">重置密码</h2>
+        {errorMessage && (
+          <div
+            role="alert"
+            aria-live="assertive"
+            className="mb-4 rounded border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm text-destructive break-all"
+          >
+            重置失败: {errorMessage}
+          </div>
+        )}
           <form autoComplete="off" onSubmit={handleSubmit(onSubmit)} className="space-y-4">
             <div className="space-y-1">
               <Label htmlFor="username-input">邮箱</Label>
