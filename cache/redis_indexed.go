@@ -57,7 +57,15 @@ func (r *redisRawIndexedCache) SetRaw(key string, data []byte, ttl time.Duration
 
 func (r *redisRawIndexedCache) SetRawWithIndex(key string, data []byte, ttl time.Duration, indexKey string) error {
 	ctx := context.Background()
+	// 如果同一 key 之前曾被加入到另一个 indexKey 下，必须先把旧 set 里的
+	// 成员移除，否则 GetByIndex(旧值) 会返回 ghost，RemoveByIndex(旧值) 还会
+	// 把 key 的数据删掉造成跨索引误删。MemoryIndexedCache 已经做了清理，
+	// 这里补齐 Redis 后端的等价行为。
+	prevIndex, _ := r.client.Get(ctx, r.metaKey(key)).Result()
 	pipe := r.client.Pipeline()
+	if prevIndex != "" && prevIndex != indexKey {
+		pipe.SRem(ctx, r.idxKey(prevIndex), key)
+	}
 	pipe.Set(ctx, r.key(key), data, ttl)
 	if indexKey != "" {
 		pipe.SAdd(ctx, r.idxKey(indexKey), key)
@@ -66,6 +74,9 @@ func (r *redisRawIndexedCache) SetRawWithIndex(key string, data []byte, ttl time
 		pipe.Set(ctx, r.metaKey(key), indexKey, ttl)
 		// Do not set TTL on the index set itself — individual data keys have their own TTL.
 		// The index set is cleaned up via RemoveByIndex or when all members are expired.
+	} else if prevIndex != "" {
+		// 从有索引退化到无索引时也要清掉 meta，否则后续 Remove 会按旧 index 操作。
+		pipe.Del(ctx, r.metaKey(key))
 	}
 	_, err := pipe.Exec(ctx)
 	return err
