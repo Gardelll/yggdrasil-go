@@ -105,11 +105,26 @@ func (t *textureRouterImpl) UploadTexture(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusBadRequest, util.NewIllegalArgumentError("Invalid texture type."))
 		return
 	}
+	// 客户端发什么我们就存什么会有两个问题：
+	//   1. 老客户端发 "ALEX"（旧路由的兼容值），但 model.ALEX 常量值其实是
+	//      "slim"。直接强转得到 ModelType("ALEX")，profile.ToResponse 里
+	//      `p.ModelType == ALEX` 始终 false，玩家披着 Alex 皮肤却被渲染成
+	//      Steve；user.SetProfile 的 switch 没有 default 分支，遇到这种值
+	//      会把 ProfileModelType 留空，影响后续序列化。
+	//   2. 任意字符串（包括 <script>/换行/超长）会写入 DB，污染 profile
+	//      表。
+	// 这里把入口收敛成白名单：default/slim 的字面值直通；旧客户端的别名
+	// "STEVE"/"ALEX" 显式映射；其它一律视为默认 STEVE。
 	modelStr := c.PostForm("model")
-	if modelStr == "" {
-		modelStr = string(model.STEVE)
+	var modelType model.ModelType
+	switch modelStr {
+	case string(model.ALEX), "ALEX":
+		modelType = model.ALEX
+	case string(model.STEVE), "STEVE", "":
+		modelType = model.STEVE
+	default:
+		modelType = model.STEVE
 	}
-	modelType := model.ModelType(modelStr)
 	file, err := c.FormFile("file")
 	if err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, util.NewIllegalArgumentError(err.Error()))
