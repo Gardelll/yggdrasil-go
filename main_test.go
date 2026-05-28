@@ -14,7 +14,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"gopkg.in/ini.v1"
 )
 
 // TestHandleListenErr_ServerClosedIsNotFatal 验证 graceful shutdown 时
@@ -70,6 +73,64 @@ func TestCheckRsaKeyFile_BadPem(t *testing.T) {
 			err := checkRsaKeyFile(privPath, pubPath)
 			if err == nil {
 				t.Fatalf("checkRsaKeyFile with bad PEM = nil, want error")
+			}
+		})
+	}
+}
+
+// TestConfigExampleSmtpTemplatesPreserveURLFragment is a regression guard for
+// a subtle quoting bug in config_example.ini. The bundled register / reset
+// email templates contain URL fragments like:
+//
+//	http://localhost:8080/profile/#emailVerifyToken={{.AccessToken}}
+//
+// If those template literals are wrapped in double-quotes, go-ini treats `#`
+// inside the value as the start of an inline comment and silently truncates
+// the value at the first `#`. The resulting "template" stops at
+// `http://localhost:8080/profile/` with no `{{.AccessToken}}` substitution
+// site, so every verification link the server mails out is a dead link with
+// no token. The fix is to use backtick raw-string quoting (which go-ini does
+// preserve as-is).
+//
+// This test loads the file the project actually ships with and asserts the
+// full template — including the `#` fragment, the `{{.AccessToken}}` action,
+// and the closing `</pre>` — survives parsing.
+func TestConfigExampleSmtpTemplatesPreserveURLFragment(t *testing.T) {
+	cfg, err := ini.Load("config_example.ini")
+	if err != nil {
+		t.Fatalf("load config_example.ini: %v", err)
+	}
+	smtp := cfg.Section("smtp")
+
+	cases := []struct {
+		key  string
+		want []string
+	}{
+		{
+			key: "register_template",
+			want: []string{
+				"#emailVerifyToken=",
+				"{{.AccessToken}}",
+				"</pre>",
+			},
+		},
+		{
+			key: "reset_password_template",
+			want: []string{
+				"#passwordResetToken=",
+				"{{.AccessToken}}",
+				"</pre>",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.key, func(t *testing.T) {
+			got := smtp.Key(tc.key).String()
+			for _, fragment := range tc.want {
+				if !strings.Contains(got, fragment) {
+					t.Errorf("smtp.%s does not contain %q after INI parse — likely truncated at '#' by double-quote wrapping; got=%q",
+						tc.key, fragment, got)
+				}
 			}
 		})
 	}
