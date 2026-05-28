@@ -526,11 +526,14 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 				upstreamResp.StatusCode = resp.StatusCode
 				upstreamResp.Body = resp.Body
 				upstreamResp.Error = resp.Error
-				if resp.Error != nil {
-					upstreamResp.ErrorMsg = resp.Error.Error()
-				}
 
 				if resp.IsSuccess {
+					// 成功路径不带 ErrorMsg：即便底层在 trailer / 部分响应里
+					// 留下了一个 resp.Error，对调用方而言这次请求是成功的，
+					// 把 Error 字符串透传出去会让 LookupProfile/HasJoined 等
+					// 把成功响应当失败处理。
+					upstreamResp.Error = nil
+
 					// Update statistics on the success path
 					state.mu.Lock()
 					state.SuccessCount++
@@ -541,6 +544,9 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 					// Mark as available (in case it was recovered)
 					u.markUpstreamAvailable(state.ID)
 				} else {
+					if resp.Error != nil {
+						upstreamResp.ErrorMsg = resp.Error.Error()
+					}
 					// Non-2xx (and not a treat-as-success 204) — record the
 					// attempt but only trip the breaker for responses that
 					// signal upstream health problems. 4xx like 404 is a
