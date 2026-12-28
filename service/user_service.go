@@ -91,6 +91,10 @@ func NewUserService(tokenService TokenService, regTokenService RegTokenService, 
 	return &userService
 }
 
+// 不用 net/mail.ParseAddress：它接受 "Name <a@b.com>" 和带引号的本地部分。
+// 地址会进入邮件头和日志，因此只放行 ASCII 白名单字符，空白与控制字符一律不匹配。
+var emailPattern = regexp.MustCompile(`^[\w+-]+(\.[\w+-]+)*@([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$`)
+
 func (u *userServiceImpl) Register(ctx context.Context, username, password, profileName, ip string) (*model.UserResponse, error) {
 	var count int64
 	if err := u.db.Table("users").Where("email = ?", username).Count(&count).Error; err != nil {
@@ -107,11 +111,7 @@ func (u *userServiceImpl) Register(ctx context.Context, username, password, prof
 	} else if _, err := u.mojangUsernameToUUID(ctx, profileName); err == nil {
 		return nil, util.NewForbiddenOperationError("profileName duplicate")
 	}
-	matched, err := regexp.MatchString("^\\w+@(\\w){2,}((\\.\\w+)+)$", username)
-	if err != nil {
-		return nil, err
-	}
-	if !matched || len(password) < 6 || isInvalidProfileName(profileName) {
+	if !emailPattern.MatchString(username) || len(password) < 6 || isInvalidProfileName(profileName) {
 		return nil, util.NewIllegalArgumentError("bad format(valid email, password longer than 5, profileName longer than 1)")
 	}
 	hashedPass, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)

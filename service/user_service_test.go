@@ -19,10 +19,12 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"yggdrasil-go/cache"
 	"yggdrasil-go/dto"
 	"yggdrasil-go/model"
+	"yggdrasil-go/util"
 
 	"github.com/google/uuid"
 	"gorm.io/driver/sqlite"
@@ -144,6 +146,99 @@ func TestRegisterWithSMTP(t *testing.T) {
 
 	if user.EmailVerified {
 		t.Error("Expected user to be unverified when SMTP is enabled, but EmailVerified is true")
+	}
+}
+
+// TestRegisterEmailFormat tests which email formats registration accepts and rejects
+func TestRegisterEmailFormat(t *testing.T) {
+	// Setup in-memory database
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("Failed to connect to database: %v", err)
+	}
+
+	// Migrate schema
+	err = db.AutoMigrate(&model.User{})
+	if err != nil {
+		t.Fatalf("Failed to migrate database: %v", err)
+	}
+
+	// Create services with SMTP disabled
+	regTokenCache := cache.NewCache[model.RegToken](nil, "reg_token", 10000000)
+	regTokenService := NewRegTokenService(regTokenCache, &SmtpConfig{Enabled: false})
+	tokenCache := cache.NewIndexedCache[*model.Token](nil, "token", 10000000)
+	tokenService := NewTokenService(tokenCache)
+	profileKeyCache := cache.NewCache[*dto.ProfileKeyPair](nil, "profile_key", 10000)
+	userService := NewUserService(tokenService, regTokenService, db, profileKeyCache, nil, false)
+
+	accepted := []string{
+		"plain_user1@example.com",
+		"first.last@gmail.com",
+		"name+tag@example.com",
+		"a-b@example.com",
+		"user@my-domain.com",
+		"First.Last+tag@mail.my-domain.co.uk",
+	}
+	for i, email := range accepted {
+		t.Run("accept "+email, func(t *testing.T) {
+			_, err := userService.Register(context.Background(), email, "password123", fmt.Sprintf("AcceptedUser%d", i), "127.0.0.1")
+			if err != nil {
+				t.Fatalf("Expected %q to be accepted, got: %v", email, err)
+			}
+			var user model.User
+			if err := db.Where("email = ?", email).First(&user).Error; err != nil {
+				t.Fatalf("Failed to find user: %v", err)
+			}
+			if user.Email != email {
+				t.Errorf("Expected email to be stored unchanged as %q, got %q", email, user.Email)
+			}
+		})
+	}
+
+	rejected := []string{
+		"",
+		"example.com",
+		"@example.com",
+		"user@",
+		"user@localhost",
+		"user@@example.com",
+		"user@other@example.com",
+		".user@example.com",
+		"user.@example.com",
+		"first..last@example.com",
+		"user@.example.com",
+		"user@example.com.",
+		"user@example..com",
+		"user@-example.com",
+		"user@example-.com",
+		"user@example.-com",
+		"user@example.com-",
+		" user@example.com",
+		"user@example.com ",
+		"first last@example.com",
+		"user@exam ple.com",
+		"user\t@example.com",
+		"user@example.com\n",
+		"user@example.com\r\nBcc: victim@example.com",
+		"user\r\n@example.com",
+		"user\x00@example.com",
+		"user\x7f@example.com",
+		"user\u0085@example.com",
+		"user\u2028@example.com",
+		`"user"@example.com`,
+		`"first last"@example.com`,
+		"Name <a@b.com>",
+		"<a@b.com>",
+		"a@example.com,b@example.com",
+	}
+	expectedErr := util.NewIllegalArgumentError("bad format(valid email, password longer than 5, profileName longer than 1)")
+	for i, email := range rejected {
+		t.Run(fmt.Sprintf("reject %q", email), func(t *testing.T) {
+			_, err := userService.Register(context.Background(), email, "password123", fmt.Sprintf("RejectedUser%d", i), "127.0.0.1")
+			if err != expectedErr {
+				t.Errorf("Expected %q to be rejected with %v, got: %v", email, expectedErr, err)
+			}
+		})
 	}
 }
 
