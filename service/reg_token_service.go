@@ -19,6 +19,7 @@ package service
 
 import (
 	"bytes"
+	"crypto/tls"
 	"fmt"
 	"github.com/wneessen/go-mail"
 	"regexp"
@@ -50,13 +51,17 @@ const (
 )
 
 type SmtpConfig struct {
-	Enabled               bool
-	SmtpServer            string
-	SmtpPort              int
-	SmtpSsl               bool
-	EmailFrom             string
-	SmtpUser              string
-	SmtpPassword          string
+	Enabled      bool
+	SmtpServer   string
+	SmtpPort     int
+	SmtpSsl      bool
+	EmailFrom    string
+	SmtpUser     string
+	SmtpPassword string
+	// Proxy 是发信要经过的代理 URL（"" 表示直连）。由 main 解析 [smtp] proxy
+	// 与 SMTP_PROXY / ALL_PROXY 环境变量后填入，这里拿到的已是最终生效值。
+	// 支持 http / https（CONNECT 隧道）与 socks5。
+	Proxy                 string
 	TitlePrefix           string
 	RegisterTemplate      string
 	ResetPasswordTemplate string
@@ -96,6 +101,7 @@ type regTokenServiceImpl struct {
 	smtpSsl               bool
 	smtpUser              string
 	smtpPassword          string
+	smtpProxy             string
 	emailFrom             string
 	titlePrefix           string
 	serverName            string
@@ -126,6 +132,7 @@ func NewRegTokenService(tokenCache cache.Cache[model.RegToken], smtpCfg *SmtpCon
 		smtpSsl:               smtpCfg.SmtpSsl,
 		smtpUser:              smtpCfg.SmtpUser,
 		smtpPassword:          smtpCfg.SmtpPassword,
+		smtpProxy:             smtpCfg.Proxy,
 		emailFrom:             smtpCfg.EmailFrom,
 		titlePrefix:           smtpCfg.TitlePrefix,
 		serverName:            smtpCfg.ServerName,
@@ -202,6 +209,24 @@ func (r *regTokenServiceImpl) SendTokenEmail(tokenType RegTokenType, email strin
 	} else {
 		opts = append(opts, mail.WithTLSPolicy(mail.TLSOpportunistic))
 	}
+
+	// 走代理时用自定义 DialContextFunc 把 TCP 隧道接进来。注意 go-mail 一旦
+	// 看到自定义 dialer 就不再套它自己的 tls.Dialer，所以 smtp_ssl=true
+	// （隐式 TLS / 465）必须由我们在隧道之上补完 TLS 握手，否则会拿明文连接
+	// 去撞 SMTPS 端口，表现为握手超时或 EOF。STARTTLS（smtp_ssl=false）不受
+	// 影响：那是 go-mail 在连接建立之后自己升级的。
+	if r.smtpProxy != "" {
+		var tlsConfig *tls.Config
+		if r.smtpSsl {
+			tlsConfig = &tls.Config{ServerName: r.smtpServer, MinVersion: tls.VersionTLS12}
+		}
+		dialContext, err := util.BuildProxyDialContext(r.smtpProxy, tlsConfig)
+		if err != nil {
+			return fmt.Errorf("failed to build smtp proxy dialer: %s", err)
+		}
+		opts = append(opts, mail.WithDialContextFunc(mail.DialContextFunc(dialContext)))
+	}
+
 	client, err := mail.NewClient(r.smtpServer, opts...)
 	if err != nil {
 		return fmt.Errorf("failed to create mail client: %s", err)

@@ -24,6 +24,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -254,7 +255,7 @@ func TestRegTokenCacheRespectsTTL(t *testing.T) {
 	_ = c.Set("no-ttl", token, 0)
 	time.Sleep(2 * time.Millisecond)
 	if _, ok := c.Get("no-ttl"); !ok {
-		t.Fatal("MemoryCache TTL=0 contract changed: entry should live forever; "+
+		t.Fatal("MemoryCache TTL=0 contract changed: entry should live forever; " +
 			"if this assertion fails, regTokenTTL no longer needs to be >0")
 	}
 }
@@ -475,5 +476,172 @@ func TestRemoveHtmlCommentsPreservesTemplateVariables(t *testing.T) {
 	// 应该保留HTML结构
 	if !strings.Contains(result, "<body>") || !strings.Contains(result, "</body>") {
 		t.Error("HTML structure was not preserved")
+	}
+}
+
+// startFakeConnectProxy 启动一个只实现 CONNECT 的最小 HTTP 代理：记录每次隧道
+// 的目标地址，回 200 之后把两端字节流对拷起来。用于验证发信确实经过了代理，
+// 而不是绕过代理直连 SMTP 服务器。
+func startFakeConnectProxy(t *testing.T, targets *[]string, mu *sync.Mutex) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(client net.Conn) {
+				reader := bufio.NewReader(client)
+				requestLine, err := reader.ReadString('\n')
+				if err != nil {
+					_ = client.Close()
+					return
+				}
+				fields := strings.Fields(strings.TrimSpace(requestLine))
+				if len(fields) < 2 || fields[0] != "CONNECT" {
+					_, _ = client.Write([]byte("HTTP/1.1 400 Bad Request\r\n\r\n"))
+					_ = client.Close()
+					return
+				}
+				for {
+					line, err := reader.ReadString('\n')
+					if err != nil {
+						_ = client.Close()
+						return
+					}
+					if strings.TrimRight(line, "\r\n") == "" {
+						break
+					}
+				}
+				mu.Lock()
+				*targets = append(*targets, fields[1])
+				mu.Unlock()
+
+				upstream, err := net.Dial("tcp", fields[1])
+				if err != nil {
+					_, _ = client.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
+					_ = client.Close()
+					return
+				}
+				// 故意把 200 和源站的 "220 ..." 问候语合并成一次写入。SMTP 是
+				// 服务端先说话的协议，真实代理下这两段本来就常常落在客户端的
+				// 同一个 read 里；拨号实现必须把读多出来的字节交还给 go-mail，
+				// 否则问候语丢失（或连接被判为异常）导致邮件永远发不出去。
+				_ = upstream.SetReadDeadline(time.Now().Add(5 * time.Second))
+				banner := make([]byte, 512)
+				n, _ := upstream.Read(banner)
+				_ = upstream.SetReadDeadline(time.Time{})
+				_, _ = client.Write(append([]byte("HTTP/1.1 200 Connection established\r\n\r\n"), banner[:n]...))
+				go func() {
+					defer func() { _ = upstream.Close() }()
+					_, _ = io.Copy(upstream, reader)
+				}()
+				go func() {
+					defer func() { _ = client.Close() }()
+					_, _ = io.Copy(client, upstream)
+				}()
+			}(conn)
+		}
+	}()
+
+	return ln.Addr().String()
+}
+
+// TestSendTokenEmailThroughHTTPProxy 验证 [smtp] proxy / SMTP_PROXY 生效：
+// 发信要经 CONNECT 隧道抵达 SMTP 服务器，而不是直连。go-mail 自己只认 HTTP(S)
+// 之外一无所知的 DialContextFunc，这里连带覆盖 util.BuildProxyDialContext 与
+// go-mail 的接线是否匹配。
+func TestSendTokenEmailThroughHTTPProxy(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		received []string
+	)
+	addr, port, stop := startFakeSMTPServer(t, &received, &mu)
+	defer stop()
+
+	var (
+		proxyMu sync.Mutex
+		targets []string
+	)
+	proxyAddr := startFakeConnectProxy(t, &targets, &proxyMu)
+
+	tokenCache := cache.NewCache[model.RegToken](nil, "reg_token_proxy_test", 1024)
+	svc := NewRegTokenService(tokenCache, &SmtpConfig{
+		Enabled:               true,
+		SmtpServer:            addr,
+		SmtpPort:              port,
+		SmtpSsl:               false,
+		Proxy:                 "http://" + proxyAddr,
+		EmailFrom:             "noreply@example.com",
+		TitlePrefix:           "[Test]",
+		RegisterTemplate:      `TOKEN={{.AccessToken}}`,
+		ResetPasswordTemplate: `RESET={{.AccessToken}}`,
+	})
+
+	if err := svc.SendTokenEmail(RegisterToken, "alice@example.com"); err != nil {
+		t.Fatalf("SendTokenEmail through proxy failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) == 0 {
+		t.Fatal("fake SMTP server did not receive any message")
+	}
+	if !strings.Contains(received[0], "TOKEN=") {
+		t.Errorf("delivered message missing TOKEN= line, got: %q", received[0])
+	}
+
+	proxyMu.Lock()
+	defer proxyMu.Unlock()
+	wantTarget := net.JoinHostPort(addr, strconv.Itoa(port))
+	if len(targets) != 1 || targets[0] != wantTarget {
+		t.Errorf("proxy tunnels = %v, want exactly one CONNECT to %s", targets, wantTarget)
+	}
+}
+
+// TestSendTokenEmailReportsBrokenProxy 验证代理不可达时 SendTokenEmail 会把错误
+// 回传给调用方（而不是静默失败），并且错误里带得上代理地址，方便运营方定位。
+func TestSendTokenEmailReportsBrokenProxy(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		received []string
+	)
+	addr, port, stop := startFakeSMTPServer(t, &received, &mu)
+	defer stop()
+
+	// 监听后立刻关闭，得到一个必定连不上的地址。
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	deadProxy := ln.Addr().String()
+	_ = ln.Close()
+
+	tokenCache := cache.NewCache[model.RegToken](nil, "reg_token_proxy_err_test", 1024)
+	svc := NewRegTokenService(tokenCache, &SmtpConfig{
+		Enabled:               true,
+		SmtpServer:            addr,
+		SmtpPort:              port,
+		Proxy:                 "http://" + deadProxy,
+		EmailFrom:             "noreply@example.com",
+		TitlePrefix:           "[Test]",
+		RegisterTemplate:      `TOKEN={{.AccessToken}}`,
+		ResetPasswordTemplate: `RESET={{.AccessToken}}`,
+	})
+
+	if err := svc.SendTokenEmail(RegisterToken, "alice@example.com"); err == nil {
+		t.Fatal("expected an error when the proxy is unreachable, got nil")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != 0 {
+		t.Errorf("mail must not reach the server directly when the proxy is down, got %d message(s)", len(received))
 	}
 }

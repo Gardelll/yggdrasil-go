@@ -1165,13 +1165,5 @@ func (u *upstreamService) LookupByUUID(ctx context.Context, uuid string) (*dto.U
 // redactProxyForLog returns a proxy URL with userinfo stripped, suitable for logs.
 // Returns "direct" for the empty input.
 func redactProxyForLog(proxyURL string) string {
-	if proxyURL == "" {
-		return "direct"
-	}
-	u, err := url.Parse(proxyURL)
-	if err != nil {
-		return "<invalid>"
-	}
-	u.User = nil
-	return u.String()
+	return util.RedactProxyForLog(proxyURL)
 }

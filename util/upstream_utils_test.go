@@ -373,3 +373,130 @@ proxy = not-a-url
 		t.Errorf("error should mention section upstream_a, got: %v", err)
 	}
 }
+
+// upstreamINIWithProxy renders a one-upstream config; defaultProxyLine and
+// upstreamProxyLine are inserted verbatim so a test can omit them entirely.
+func upstreamINIWithProxy(defaultProxyLine, upstreamProxyLine string) string {
+	return `
+[upstream]
+services = a
+` + defaultProxyLine + `
+
+[upstream_a]
+profile_url = https://a.example.com/profile/{uuid}
+lookup_by_name_url = https://a.example.com/byname/{username}
+lookup_by_uuid_url = https://a.example.com/byuuid/{uuid}
+bulk_lookup_url = https://a.example.com/bulk
+join_url = https://a.example.com/join
+has_joined_url = https://a.example.com/hasJoined
+public_keys_url = https://a.example.com/publickeys
+timeout = 10000
+` + upstreamProxyLine + `
+`
+}
+
+// parseUpstreamINI loads an INI source and runs it through ParseUpstreamConfig
+// exactly the way main does.
+func parseUpstreamINI(t *testing.T, iniSrc string) ([]*UpstreamServiceConfig, error) {
+	t.Helper()
+	cfg, err := ini.Load([]byte(iniSrc))
+	if err != nil {
+		t.Fatalf("ini.Load: %v", err)
+	}
+	var upstreamCfg UpstreamConfig
+	if section, sectionErr := cfg.GetSection("upstream"); sectionErr == nil {
+		if err := section.MapTo(&upstreamCfg); err != nil {
+			t.Fatalf("MapTo: %v", err)
+		}
+	}
+	return ParseUpstreamConfig(&upstreamCfg, cfg)
+}
+
+// TestParseUpstreamConfig_DefaultProxyFromEnv verifies that an unset
+// default_proxy falls back to the standard proxy environment variables, and
+// that a per-upstream override still wins over the inherited value.
+func TestParseUpstreamConfig_DefaultProxyFromEnv(t *testing.T) {
+	clearProxyEnv(t)
+	t.Setenv("HTTPS_PROXY", "http://env-proxy:8080")
+
+	got, err := parseUpstreamINI(t, upstreamINIWithProxy("", ""))
+	if err != nil {
+		t.Fatalf("ParseUpstreamConfig: %v", err)
+	}
+	if len(got) != 1 || got[0].Proxy != "http://env-proxy:8080" {
+		t.Fatalf("Proxy = %q, want http://env-proxy:8080", got[0].Proxy)
+	}
+
+	got, err = parseUpstreamINI(t, upstreamINIWithProxy("", "proxy = direct"))
+	if err != nil {
+		t.Fatalf("ParseUpstreamConfig: %v", err)
+	}
+	if got[0].Proxy != "" {
+		t.Errorf("per-upstream direct should beat the env proxy, got %q", got[0].Proxy)
+	}
+}
+
+// TestParseUpstreamConfig_ConfigDefaultProxyBeatsEnv verifies the config file
+// takes precedence over the environment.
+func TestParseUpstreamConfig_ConfigDefaultProxyBeatsEnv(t *testing.T) {
+	clearProxyEnv(t)
+	t.Setenv("HTTPS_PROXY", "http://env-proxy:8080")
+	t.Setenv("ALL_PROXY", "socks5://env-proxy:1080")
+
+	got, err := parseUpstreamINI(t, upstreamINIWithProxy("default_proxy = socks5://config-proxy:1080", ""))
+	if err != nil {
+		t.Fatalf("ParseUpstreamConfig: %v", err)
+	}
+	if got[0].Proxy != "socks5://config-proxy:1080" {
+		t.Errorf("Proxy = %q, want socks5://config-proxy:1080", got[0].Proxy)
+	}
+}
+
+// TestParseUpstreamConfig_DefaultProxyDirectIgnoresEnv verifies `direct` is the
+// escape hatch for hosts that export proxy variables globally.
+func TestParseUpstreamConfig_DefaultProxyDirectIgnoresEnv(t *testing.T) {
+	clearProxyEnv(t)
+	t.Setenv("HTTPS_PROXY", "http://env-proxy:8080")
+
+	got, err := parseUpstreamINI(t, upstreamINIWithProxy("default_proxy = direct", ""))
+	if err != nil {
+		t.Fatalf("ParseUpstreamConfig: %v", err)
+	}
+	if got[0].Proxy != "" {
+		t.Errorf("default_proxy = direct should force direct, got %q", got[0].Proxy)
+	}
+}
+
+// TestParseUpstreamConfig_NoUpstreamSectionUsesEnvProxy verifies the
+// backward-compatible default Mojang upstream also honors the environment.
+func TestParseUpstreamConfig_NoUpstreamSectionUsesEnvProxy(t *testing.T) {
+	clearProxyEnv(t)
+	t.Setenv("ALL_PROXY", "socks5://127.0.0.1:1080")
+
+	cfg := ini.Empty()
+	got, err := ParseUpstreamConfig(&UpstreamConfig{}, cfg)
+	if err != nil {
+		t.Fatalf("ParseUpstreamConfig: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("got %d upstreams, want 1 (default mojang)", len(got))
+	}
+	if got[0].Proxy != "socks5://127.0.0.1:1080" {
+		t.Errorf("default mojang Proxy = %q, want socks5://127.0.0.1:1080", got[0].Proxy)
+	}
+}
+
+// TestParseUpstreamConfig_InvalidEnvProxy verifies fail-fast on a broken
+// environment value, with the offending variable named in the error.
+func TestParseUpstreamConfig_InvalidEnvProxy(t *testing.T) {
+	clearProxyEnv(t)
+	t.Setenv("ALL_PROXY", "socks4://nope:1080")
+
+	_, err := parseUpstreamINI(t, upstreamINIWithProxy("", ""))
+	if err == nil {
+		t.Fatal("expected error for invalid ALL_PROXY, got nil")
+	}
+	if !strings.Contains(err.Error(), "ALL_PROXY") {
+		t.Errorf("error should name the environment variable, got: %v", err)
+	}
+}

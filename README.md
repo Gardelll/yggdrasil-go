@@ -128,16 +128,21 @@ redis_key_prefix = ygg:
 
 > 注意：使用 Redis 需要在编译时包含 `redis` 构建标签（官方发布版已默认包含）。
 
-## 上游代理配置
+## 网络代理配置
 
 当服务器无法直连 Mojang 等上游认证服务（如部署在国内机房）时，可让上游 HTTP 请求走代理。支持的 scheme：`http`、`https`、`socks5`，认证信息内嵌在 URL 中（`scheme://user:pass@host:port`）。
+
+### 上游代理
 
 在 `config.ini` 的 `[upstream]` 段配置全局默认代理，并按需在各个 `[upstream_*]` 段中覆盖：
 
 ```ini
 [upstream]
 services = mojang
-; 全局默认代理（留空表示直连）
+; 全局默认代理
+;   留空     -> 回退到环境变量 HTTPS_PROXY / ALL_PROXY / HTTP_PROXY
+;   direct   -> 强制直连，忽略环境变量
+;   <url>    -> 使用指定代理（覆盖环境变量）
 default_proxy = socks5://user:pass@127.0.0.1:1080
 
 [upstream_mojang]
@@ -148,6 +153,31 @@ default_proxy = socks5://user:pass@127.0.0.1:1080
 ;   <url>    -> 使用指定代理（覆盖全局默认）
 ;proxy =
 ```
+
+### SMTP 发信代理
+
+`[smtp]` 段的 `proxy` 让验证 / 重置密码邮件也经代理投递，取值语义与 `default_proxy` 一致（留空回退环境变量、`direct` 强制直连、`<url>` 显式指定）：
+
+```ini
+[smtp]
+; 省略其他字段……
+proxy = socks5://user:pass@127.0.0.1:1080
+```
+
+`http` / `https` 代理通过 CONNECT 隧道转发；`smtp_ssl = true`（隐式 TLS / 465 端口）时 TLS 握手在隧道内完成，STARTTLS 同样正常工作。
+
+### 环境变量回退
+
+配置文件始终优先，留空时才读环境变量；大写变量优先于小写：
+
+| 用途 | 读取的环境变量（按优先级） |
+| --- | --- |
+| 上游请求 | `HTTPS_PROXY` → `ALL_PROXY` → `HTTP_PROXY` |
+| SMTP 发信 | `SMTP_PROXY` → `ALL_PROXY` |
+
+SMTP 刻意不继承 `HTTP_PROXY` / `HTTPS_PROXY`：这两个变量是为 HTTP 流量定义的，而企业 HTTP 代理通常拒绝 CONNECT 到 25/465/587 端口，继承只会让原本能直连发信的部署突然发不出邮件。
+
+环境变量的值可以省略 scheme（`proxy.example.com:8080` 等同于 `http://proxy.example.com:8080`）。`NO_PROXY` 例外列表**不**被支持：需要某个上游直连时，在其 `[upstream_*]` 段写 `proxy = direct`；需要全部直连时把 `default_proxy` / `[smtp] proxy` 写成 `direct`。代理地址无效时进程启动即失败（日志中会指出是配置项还是哪个环境变量出错），不会静默退化为直连。
 
 ## 实现差异
 

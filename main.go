@@ -64,6 +64,7 @@ type SmtpCfg struct {
 	EmailFrom                 string `ini:"email_from"`
 	SmtpUser                  string `ini:"smtp_user"`
 	SmtpPassword              string `ini:"smtp_password"`
+	Proxy                     string `ini:"proxy"`
 	TitlePrefix               string `ini:"title_prefix"`
 	RegisterTemplateFile      string `ini:"register_template_file"`
 	RegisterTemplate          string `ini:"register_template"`
@@ -188,6 +189,29 @@ func main() {
 	} else {
 		log.Println("SMTP 配置缺失, 已禁用邮箱验证")
 	}
+
+	// 发信代理：[smtp] proxy 优先，留空时回退到 SMTP_PROXY / ALL_PROXY 环境变量。
+	// 无效值 fail-fast，避免运营方以为邮件走了代理、实际上却在直连（或压根发不出去）；
+	// 只在邮件功能启用时才校验，免得没配邮件的部署被一个用不上的代理变量拦在启动之前。
+	var smtpProxy string
+	if smtpEnabled {
+		resolved, source, proxyErr := util.ResolveProxyWithEnv(smtpCfg.Proxy, util.SMTPProxyEnvVars)
+		if proxyErr != nil {
+			if source == util.ProxySourceConfig {
+				log.Fatalf("错误: [smtp] proxy 配置无效: %v", proxyErr)
+			}
+			log.Fatalf("错误: 环境变量 %s 的代理地址无效: %v", source, proxyErr)
+		}
+		smtpProxy = resolved
+		if smtpProxy != "" {
+			if source == util.ProxySourceConfig {
+				log.Printf("SMTP 发信将通过代理: %s", util.RedactProxyForLog(smtpProxy))
+			} else {
+				log.Printf("SMTP 发信将通过代理 %s (继承自环境变量 %s, 如需直连请设置 [smtp] proxy = %s)",
+					util.RedactProxyForLog(smtpProxy), source, util.ProxyDirectKeyword)
+			}
+		}
+	}
 	if err := checkRsaKeyFile(privateKeyPath, publicKeyPath); err != nil {
 		log.Fatalln("RSA 密钥文件检查失败:", err)
 	}
@@ -244,6 +268,7 @@ func main() {
 		EmailFrom:             smtpCfg.EmailFrom,
 		SmtpUser:              smtpCfg.SmtpUser,
 		SmtpPassword:          smtpCfg.SmtpPassword,
+		Proxy:                 smtpProxy,
 		TitlePrefix:           smtpCfg.TitlePrefix,
 		RegisterTemplate:      registerTemplate,
 		ResetPasswordTemplate: resetPasswordTemplate,

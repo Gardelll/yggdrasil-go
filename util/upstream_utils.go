@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"gopkg.in/ini.v1"
+	"log"
 	"net/url"
 	"strings"
 )
@@ -75,6 +76,28 @@ func ParseUpstreamConfig(upstreamCfg *UpstreamConfig, cfg *ini.File) ([]*Upstrea
 
 	// Parse the main [upstream] section
 	hasUpstream := cfg.HasSection("upstream")
+
+	// Resolve the global default proxy first: the INI value wins, and an empty
+	// one falls back to the usual HTTPS_PROXY / ALL_PROXY / HTTP_PROXY variables.
+	// 校验放在最前面，即使没有任何上游真的继承它也要 fail-fast；同时也覆盖
+	// 「没有 [upstream] 段」的向后兼容分支，否则容器里设了 HTTPS_PROXY 却
+	// 只有默认 Mojang 上游时代理会被静默忽略。
+	configuredDefaultProxy := ""
+	if hasUpstream && upstreamCfg != nil {
+		configuredDefaultProxy = upstreamCfg.DefaultProxy
+	}
+	defaultProxy, proxySource, err := ResolveProxyWithEnv(configuredDefaultProxy, UpstreamProxyEnvVars)
+	if err != nil {
+		if proxySource == ProxySourceConfig {
+			return nil, fmt.Errorf("section 'upstream' has invalid default_proxy: %w", err)
+		}
+		return nil, fmt.Errorf("environment variable %s has an invalid proxy URL: %w", proxySource, err)
+	}
+	if defaultProxy != "" && proxySource != ProxySourceConfig {
+		log.Printf("上游默认代理继承自环境变量 %s: %s (如需直连请设置 [upstream] default_proxy = %s)",
+			proxySource, RedactProxyForLog(defaultProxy), ProxyDirectKeyword)
+	}
+
 	if !hasUpstream {
 		// [upstream] section does not exist - return default Mojang upstream for backward compatibility
 		mojangConfig := &UpstreamServiceConfig{
@@ -87,15 +110,9 @@ func ParseUpstreamConfig(upstreamCfg *UpstreamConfig, cfg *ini.File) ([]*Upstrea
 			HasJoinedURL:    DefaultMojangHasJoinedURL,
 			PublicKeysURL:   DefaultMojangPublicKeysURL,
 			Timeout:         DefaultMojangTimeout,
+			Proxy:           defaultProxy,
 		}
 		return []*UpstreamServiceConfig{mojangConfig}, nil
-	}
-
-	// Validate default proxy upfront (fail-fast even if no upstream actually inherits it).
-	if upstreamCfg.DefaultProxy != "" {
-		if err := ValidateProxyURL(upstreamCfg.DefaultProxy); err != nil {
-			return nil, fmt.Errorf("section 'upstream' has invalid default_proxy: %w", err)
-		}
 	}
 
 	// If [upstream] section exists but services is empty, return pure local mode (no upstreams)
@@ -146,7 +163,7 @@ func ParseUpstreamConfig(upstreamCfg *UpstreamConfig, cfg *ini.File) ([]*Upstrea
 		}
 
 		rawProxy := section.Key("proxy").String()
-		effectiveProxy, err := ResolveUpstreamProxy(rawProxy, upstreamCfg.DefaultProxy)
+		effectiveProxy, err := ResolveUpstreamProxy(rawProxy, defaultProxy)
 		if err != nil {
 			return nil, fmt.Errorf("section '%s' has invalid %s: %w", sectionName, "proxy", err)
 		}
