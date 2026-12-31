@@ -164,7 +164,6 @@ func main() {
 			LookupByNameURL: util.DefaultMojangLookupByNameURL,
 			LookupByUUIDURL: util.DefaultMojangLookupByUUIDURL,
 			BulkLookupURL:   util.DefaultMojangBulkLookupURL,
-			JoinURL:         util.DefaultMojangJoinURL,
 			HasJoinedURL:    util.DefaultMojangHasJoinedURL,
 			PublicKeysURL:   util.DefaultMojangPublicKeysURL,
 			Timeout:         util.DefaultMojangTimeout,

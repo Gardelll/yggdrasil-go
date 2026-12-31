@@ -32,7 +32,6 @@ const (
 	DefaultMojangLookupByNameURL = "https://api.minecraftservices.com/minecraft/profile/lookup/name/{username}"
 	DefaultMojangLookupByUUIDURL = "https://api.minecraftservices.com/minecraft/profile/lookup/{uuid}"
 	DefaultMojangBulkLookupURL   = "https://api.minecraftservices.com/minecraft/profile/lookup/bulk/byname"
-	DefaultMojangJoinURL         = "https://sessionserver.mojang.com/session/minecraft/join"
 	DefaultMojangHasJoinedURL    = "https://sessionserver.mojang.com/session/minecraft/hasJoined"
 	DefaultMojangPublicKeysURL   = "https://api.minecraftservices.com/publickeys"
 	DefaultMojangTimeout         = 10000
@@ -55,7 +54,6 @@ type UpstreamServiceConfig struct {
 	LookupByNameURL string `ini:"lookup_by_name_url"` // Lookup by username endpoint (supports {username} placeholder)
 	LookupByUUIDURL string `ini:"lookup_by_uuid_url"` // Lookup by UUID endpoint (supports {uuid} placeholder)
 	BulkLookupURL   string `ini:"bulk_lookup_url"`    // Bulk lookup endpoint (POST)
-	JoinURL         string `ini:"join_url"`           // Join server endpoint (POST)
 	HasJoinedURL    string `ini:"has_joined_url"`     // Verify has joined endpoint (supports query parameters)
 	PublicKeysURL   string `ini:"public_keys_url"`    // Public keys endpoint
 	Timeout         int    `ini:"timeout"`            // Request timeout in milliseconds
@@ -106,7 +104,6 @@ func ParseUpstreamConfig(upstreamCfg *UpstreamConfig, cfg *ini.File) ([]*Upstrea
 			LookupByNameURL: DefaultMojangLookupByNameURL,
 			LookupByUUIDURL: DefaultMojangLookupByUUIDURL,
 			BulkLookupURL:   DefaultMojangBulkLookupURL,
-			JoinURL:         DefaultMojangJoinURL,
 			HasJoinedURL:    DefaultMojangHasJoinedURL,
 			PublicKeysURL:   DefaultMojangPublicKeysURL,
 			Timeout:         DefaultMojangTimeout,
@@ -148,9 +145,6 @@ func ParseUpstreamConfig(upstreamCfg *UpstreamConfig, cfg *ini.File) ([]*Upstrea
 		}
 		if err = ValidateURLTemplate(serviceConfig.BulkLookupURL); err != nil {
 			return nil, fmt.Errorf("section '%s' has invalid %s: %w", sectionName, "bulk_lookup_url", err)
-		}
-		if err = ValidateURLTemplate(serviceConfig.JoinURL); err != nil {
-			return nil, fmt.Errorf("section '%s' has invalid %s: %w", sectionName, "join_url", err)
 		}
 		if err = ValidateURLTemplate(serviceConfig.HasJoinedURL); err != nil {
 			return nil, fmt.Errorf("section '%s' has invalid %s: %w", sectionName, "has_joined_url", err)

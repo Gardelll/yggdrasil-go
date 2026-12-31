@@ -4,13 +4,17 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"yggdrasil-go/cache"
+	"yggdrasil-go/dto"
 	"yggdrasil-go/model"
 	"yggdrasil-go/util"
 )
@@ -82,30 +86,67 @@ func TestJoinServerRejectsUnknownTokenWithoutUpstream(t *testing.T) {
 	}
 }
 
-type joinUpstreamStub struct {
-	IUpstreamService
-	verify func(context.Context, string, string, string) error
-}
-
-func (s joinUpstreamStub) VerifySession(ctx context.Context, accessToken, profileID, serverID string) error {
-	return s.verify(ctx, accessToken, profileID, serverID)
-}
-
-func TestJoinServerStillDelegatesUnknownTokenToConfiguredUpstream(t *testing.T) {
+func TestUpstreamsAreUsedForHasJoinedOnly(t *testing.T) {
+	const username, profileID, serverID, ip = "RemotePlayer", "remote-profile", "test-server", "192.0.2.10"
+	var lookups atomic.Int32
+	firstLookup := make(chan struct{})
+	newUpstream := func(status int) *httptest.Server {
+		t.Helper()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			lookups.Add(1)
+			query := r.URL.Query()
+			if r.Method != http.MethodGet || r.URL.Path != "/hasJoined" || len(query) != 3 ||
+				query.Get("username") != username || query.Get("serverId") != serverID || query.Get("ip") != ip ||
+				r.ContentLength != 0 || r.Header.Get("Authorization") != "" {
+				t.Error("upstream received something other than the expected hasJoined query")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if status == http.StatusNoContent {
+				w.WriteHeader(status)
+				close(firstLookup)
+				return
+			}
+			select {
+			case <-firstLookup:
+			case <-r.Context().Done():
+				return
+			}
+			if err := json.NewEncoder(w).Encode(dto.JoinedResponse{ID: profileID, Name: username}); err != nil {
+				t.Errorf("write upstream profile: %v", err)
+			}
+		}))
+		t.Cleanup(server.Close)
+		return server
+	}
+	first, second := newUpstream(http.StatusNoContent), newUpstream(http.StatusOK)
+	upstream, err := NewUpstreamService(&util.UpstreamConfig{PoolSize: 2, RetryInterval: 100, RecoveryTimeout: 60000}, []*util.UpstreamServiceConfig{
+		{Id: "first", HasJoinedURL: first.URL + "/hasJoined", Timeout: 2000},
+		{Id: "second", HasJoinedURL: second.URL + "/hasJoined", Timeout: 2000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions := cache.NewMemoryCache[*model.AuthenticationSession](16)
+	svc := NewSessionService(sessions, NewTokenService(cache.NewMemoryIndexedCache[*model.Token](16)), upstream)
 	ctx := context.Background()
-	const token, profileID, serverID = "upstream-token", "upstream-profile", "test-server"
-	upstreamError := errors.New("upstream rejected the join")
-	called := false
-	upstream := joinUpstreamStub{verify: func(gotCtx context.Context, gotToken, gotProfile, gotServer string) error {
-		called = true
-		if gotCtx != ctx || gotToken != token || gotProfile != profileID || gotServer != serverID {
-			t.Error("join parameters changed before calling the upstream")
-		}
-		return upstreamError
-	}}
-	svc := NewSessionService(cache.NewMemoryCache[*model.AuthenticationSession](16), NewTokenService(cache.NewMemoryIndexedCache[*model.Token](16)), upstream)
-	if err := svc.JoinServer(ctx, token, serverID, profileID, ""); !called || !errors.Is(err, upstreamError) {
-		t.Fatalf("JoinServer returned %v, want the upstream result", err)
+	err = svc.JoinServer(ctx, "unknown-token", serverID, profileID, ip)
+	var apiErr util.YggdrasilError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusForbidden {
+		t.Fatalf("JoinServer returned %v, want invalid token", err)
+	}
+	if calls := lookups.Load(); calls != 0 {
+		t.Fatalf("JoinServer made %d upstream requests", calls)
+	}
+	if _, ok := sessions.Get(serverID); ok {
+		t.Fatal("JoinServer created a local session for an unknown token")
+	}
+	response, err := svc.HasJoinedServer(ctx, serverID, username, ip, "https://example.test")
+	if err != nil || response == nil || response.ID != profileID || response.Name != username {
+		t.Fatalf("HasJoinedServer returned (%+v, %v), want the matching upstream profile", response, err)
+	}
+	if calls := lookups.Load(); calls != 2 {
+		t.Fatalf("HasJoinedServer made %d upstream queries, want 2", calls)
 	}
 }
 

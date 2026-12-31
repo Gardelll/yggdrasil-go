@@ -59,7 +59,6 @@ const (
 	OpLookupBulk    = "LookupBulkProfiles"
 	OpHasJoined     = "HasJoined"
 	OpGetPublicKeys = "GetPublicKeys"
-	OpVerifySession = "VerifySession"
 )
 
 // UpstreamServiceState represents the runtime state of an upstream service
@@ -69,7 +68,6 @@ type UpstreamServiceState struct {
 	LookupByNameURL string        // Lookup by username endpoint (supports {username} placeholder)
 	LookupByUUIDURL string        // Lookup by UUID endpoint (supports {uuid} placeholder)
 	BulkLookupURL   string        // Bulk lookup endpoint (POST)
-	JoinURL         string        // Join server endpoint (POST)
 	HasJoinedURL    string        // Verify has joined endpoint (supports query parameters)
 	PublicKeysURL   string        // Public keys endpoint
 	Timeout         time.Duration // Request timeout
@@ -186,9 +184,6 @@ type IUpstreamService interface {
 	// LookupBulkProfiles queries multiple player profiles by username
 	LookupBulkProfiles(ctx context.Context, usernames []string) ([]*dto.ProfileResponse, error)
 
-	// VerifySession verifies a player session (join server)
-	VerifySession(ctx context.Context, accessToken, selectedProfile, serverId string) error
-
 	// HasJoined checks if a player has joined a server
 	HasJoined(ctx context.Context, username, serverId string, ipAddress *string) (*dto.JoinedResponse, error)
 
@@ -285,7 +280,6 @@ func NewUpstreamService(config *util.UpstreamConfig, upstreamConfigs []*util.Ups
 			LookupByNameURL: cfg.LookupByNameURL,
 			LookupByUUIDURL: cfg.LookupByUUIDURL,
 			BulkLookupURL:   cfg.BulkLookupURL,
-			JoinURL:         cfg.JoinURL,
 			HasJoinedURL:    cfg.HasJoinedURL,
 			PublicKeysURL:   cfg.PublicKeysURL,
 			Timeout:         time.Duration(cfg.Timeout) * time.Millisecond,
@@ -300,8 +294,8 @@ func NewUpstreamService(config *util.UpstreamConfig, upstreamConfigs []*util.Ups
 	if !degradedMode {
 		log.Printf("已初始化 %d 个上游验证服务: %v", len(upstreams), config.Services)
 		for id, state := range upstreams {
-			log.Printf("  - %s: profile=%s, byname=%s, byuuid=%s, bulk=%s, join=%s, hasJoined=%s, publicKeys=%s, proxy=%s",
-				id, state.ProfileURL, state.LookupByNameURL, state.LookupByUUIDURL, state.BulkLookupURL, state.JoinURL, state.HasJoinedURL, state.PublicKeysURL, redactProxyForLog(state.Proxy))
+			log.Printf("  - %s: profile=%s, byname=%s, byuuid=%s, bulk=%s, hasJoined=%s, publicKeys=%s, proxy=%s",
+				id, state.ProfileURL, state.LookupByNameURL, state.LookupByUUIDURL, state.BulkLookupURL, state.HasJoinedURL, state.PublicKeysURL, redactProxyForLog(state.Proxy))
 		}
 	}
 
@@ -654,24 +648,15 @@ func (u *upstreamService) aggregateResponses(req *UpstreamRequest, responsesChan
 	return result
 }
 
-// doHTTPRequestWithFullURL performs an HTTP request to a specific upstream with full URL
-// treat204AsSuccess: true if 204 means success (for operations like join), false if 204 means not found (for queries)
+// doHTTPRequestWithFullURL queries a specific upstream. A 204 response indicates a miss.
 func (u *upstreamService) doHTTPRequestWithFullURL(ctx context.Context, upstream *UpstreamServiceState,
-	method, fullURL string, body []byte, treat204AsSuccess bool) (*UpstreamResponse, error) {
+	method, fullURL string, body []byte) (*UpstreamResponse, error) {
 
 	// Use the generalized HTTP utility function
 	httpResp, err := util.DoHTTPRequestWithContext(ctx, upstream.client, method, fullURL, body, upstream.Timeout)
 
 	if err != nil && httpResp == nil {
 		return nil, err
-	}
-
-	// Handle 204 No Content based on operation type (per Yggdrasil spec)
-	// For query operations (LookupProfile, HasJoined, etc.), 204 means "not found" (failure)
-	// For operation endpoints (VerifySession, etc.), 204 means "success"
-	isSuccess := httpResp.IsSuccess
-	if httpResp.StatusCode == http.StatusNoContent {
-		isSuccess = treat204AsSuccess
 	}
 
 	// Convert util.HTTPResponse to UpstreamResponse
@@ -681,7 +666,7 @@ func (u *upstreamService) doHTTPRequestWithFullURL(ctx context.Context, upstream
 		StatusCode: httpResp.StatusCode,
 		Body:       httpResp.Body,
 		Duration:   httpResp.Duration,
-		IsSuccess:  isSuccess,
+		IsSuccess:  httpResp.IsSuccess && httpResp.StatusCode != http.StatusNoContent,
 		Error:      httpResp.Error,
 	}
 
@@ -728,7 +713,7 @@ func (u *upstreamService) LookupProfile(ctx context.Context, profileID string, u
 		} else {
 			actualURL = fmt.Sprintf("%s?unsigned=false", actualURL)
 		}
-		return u.doHTTPRequestWithFullURL(ctx, upstream, "GET", actualURL, nil, false)
+		return u.doHTTPRequestWithFullURL(ctx, upstream, "GET", actualURL, nil)
 	})
 
 	// Log the request
@@ -792,7 +777,7 @@ func (u *upstreamService) LookupBulkProfiles(ctx context.Context, usernames []st
 	// Send concurrent requests
 	result := u.requestAllUpstreams(ctx, req, func(upstream *UpstreamServiceState) (*UpstreamResponse, error) {
 		// Use configured BulkLookupURL (no placeholders needed for bulk lookup)
-		return u.doHTTPRequestWithFullURL(ctx, upstream, "POST", upstream.BulkLookupURL, bodyBytes, false)
+		return u.doHTTPRequestWithFullURL(ctx, upstream, "POST", upstream.BulkLookupURL, bodyBytes)
 	})
 
 	// Log the request
@@ -830,58 +815,6 @@ func (u *upstreamService) LookupBulkProfiles(ctx context.Context, usernames []st
 	}
 
 	return profiles, nil
-}
-
-// VerifySession verifies a player session (join server)
-func (u *upstreamService) VerifySession(ctx context.Context, accessToken, selectedProfile, serverId string) error {
-	// Degraded mode check
-	if u.degradedMode {
-		log.Printf("Degraded mode: skipping upstream session verification")
-		return nil
-	}
-
-	u.incrementRequestCounter()
-
-	req := &UpstreamRequest{
-		ID:          generateRequestID(),
-		Timestamp:   time.Now(),
-		Operation:   OpVerifySession,
-		AggStrategy: RaceToSuccess,
-		Deadline:    time.Now().Add(30 * time.Second),
-	}
-
-	// Acquire pool permit
-	if err := u.pool.Acquire(ctx); err != nil {
-		return fmt.Errorf("failed to acquire pool permit: %w", err)
-	}
-	defer u.pool.Release()
-
-	// Prepare request body - forward all parameters from client request
-	reqBody := map[string]string{
-		"accessToken":     accessToken,
-		"selectedProfile": selectedProfile,
-		"serverId":        serverId,
-	}
-
-	bodyBytes, err := json.Marshal(reqBody)
-	if err != nil {
-		return fmt.Errorf("failed to marshal request body: %w", err)
-	}
-
-	// Send concurrent requests
-	result := u.requestAllUpstreams(ctx, req, func(upstream *UpstreamServiceState) (*UpstreamResponse, error) {
-		// Use configured JoinURL (no placeholders needed)
-		return u.doHTTPRequestWithFullURL(ctx, upstream, "POST", upstream.JoinURL, bodyBytes, true)
-	})
-
-	// Log the request
-	u.logRequest(req, result)
-
-	if !result.IsSuccess {
-		return result.Error
-	}
-
-	return nil
 }
 
 // HasJoined checks if a player has joined a server
@@ -923,7 +856,7 @@ func (u *upstreamService) HasJoined(ctx context.Context, username, serverId stri
 			q.Set("ip", *ipAddress)
 		}
 		parsedURL.RawQuery = q.Encode()
-		return u.doHTTPRequestWithFullURL(ctx, upstream, "GET", parsedURL.String(), nil, false)
+		return u.doHTTPRequestWithFullURL(ctx, upstream, "GET", parsedURL.String(), nil)
 	})
 
 	// Log the request
@@ -983,7 +916,7 @@ func (u *upstreamService) GetPublicKeys(ctx context.Context) (*dto.PublicKeysRes
 	// Send concurrent requests
 	result := u.requestAllUpstreams(ctx, req, func(upstream *UpstreamServiceState) (*UpstreamResponse, error) {
 		// Use configured PublicKeysURL (no placeholders needed)
-		return u.doHTTPRequestWithFullURL(ctx, upstream, "GET", upstream.PublicKeysURL, nil, false)
+		return u.doHTTPRequestWithFullURL(ctx, upstream, "GET", upstream.PublicKeysURL, nil)
 	})
 
 	// Log the request
@@ -1079,7 +1012,7 @@ func (u *upstreamService) LookupByName(ctx context.Context, username string) (*d
 		actualURL := util.ReplaceURLPlaceholders(upstream.LookupByNameURL, map[string]string{
 			"username": username,
 		})
-		return u.doHTTPRequestWithFullURL(ctx, upstream, "GET", actualURL, nil, false)
+		return u.doHTTPRequestWithFullURL(ctx, upstream, "GET", actualURL, nil)
 	})
 
 	// Log the request
@@ -1140,7 +1073,7 @@ func (u *upstreamService) LookupByUUID(ctx context.Context, uuid string) (*dto.U
 		actualURL := util.ReplaceURLPlaceholders(upstream.LookupByUUIDURL, map[string]string{
 			"uuid": uuid,
 		})
-		return u.doHTTPRequestWithFullURL(ctx, upstream, "GET", actualURL, nil, false)
+		return u.doHTTPRequestWithFullURL(ctx, upstream, "GET", actualURL, nil)
 	})
 
 	// Log the request

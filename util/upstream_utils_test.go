@@ -230,7 +230,6 @@ profile_url = https://a.example.com/profile/{uuid}
 lookup_by_name_url = https://a.example.com/byname/{username}
 lookup_by_uuid_url = https://a.example.com/byuuid/{uuid}
 bulk_lookup_url = https://a.example.com/bulk
-join_url = https://a.example.com/join
 has_joined_url = https://a.example.com/hasJoined
 public_keys_url = https://a.example.com/publickeys
 timeout = 10000
@@ -240,7 +239,6 @@ profile_url = https://b.example.com/profile/{uuid}
 lookup_by_name_url = https://b.example.com/byname/{username}
 lookup_by_uuid_url = https://b.example.com/byuuid/{uuid}
 bulk_lookup_url = https://b.example.com/bulk
-join_url = https://b.example.com/join
 has_joined_url = https://b.example.com/hasJoined
 public_keys_url = https://b.example.com/publickeys
 timeout = 10000
@@ -251,7 +249,6 @@ profile_url = https://c.example.com/profile/{uuid}
 lookup_by_name_url = https://c.example.com/byname/{username}
 lookup_by_uuid_url = https://c.example.com/byuuid/{uuid}
 bulk_lookup_url = https://c.example.com/bulk
-join_url = https://c.example.com/join
 has_joined_url = https://c.example.com/hasJoined
 public_keys_url = https://c.example.com/publickeys
 timeout = 10000
@@ -301,7 +298,6 @@ profile_url = https://a.example.com/profile/{uuid}
 lookup_by_name_url = https://a.example.com/byname/{username}
 lookup_by_uuid_url = https://a.example.com/byuuid/{uuid}
 bulk_lookup_url = https://a.example.com/bulk
-join_url = https://a.example.com/join
 has_joined_url = https://a.example.com/hasJoined
 public_keys_url = https://a.example.com/publickeys
 timeout = 10000
@@ -351,7 +347,6 @@ profile_url = https://a.example.com/profile/{uuid}
 lookup_by_name_url = https://a.example.com/byname/{username}
 lookup_by_uuid_url = https://a.example.com/byuuid/{uuid}
 bulk_lookup_url = https://a.example.com/bulk
-join_url = https://a.example.com/join
 has_joined_url = https://a.example.com/hasJoined
 public_keys_url = https://a.example.com/publickeys
 timeout = 10000
@@ -387,7 +382,6 @@ profile_url = https://a.example.com/profile/{uuid}
 lookup_by_name_url = https://a.example.com/byname/{username}
 lookup_by_uuid_url = https://a.example.com/byuuid/{uuid}
 bulk_lookup_url = https://a.example.com/bulk
-join_url = https://a.example.com/join
 has_joined_url = https://a.example.com/hasJoined
 public_keys_url = https://a.example.com/publickeys
 timeout = 10000
@@ -410,6 +404,17 @@ func parseUpstreamINI(t *testing.T, iniSrc string) ([]*UpstreamServiceConfig, er
 		}
 	}
 	return ParseUpstreamConfig(&upstreamCfg, cfg)
+}
+
+func TestParseUpstreamConfigIgnoresLegacyJoinURL(t *testing.T) {
+	clearProxyEnv(t)
+	got, err := parseUpstreamINI(t, upstreamINIWithProxy("", "")+"join_url = obsolete-value\n")
+	if err != nil {
+		t.Fatalf("legacy join_url prevented loading the upstream: %v", err)
+	}
+	if len(got) != 1 || got[0].HasJoinedURL != "https://a.example.com/hasJoined" {
+		t.Fatalf("legacy join_url affected the configured hasJoined endpoint: %+v", got)
+	}
 }
 
 // TestParseUpstreamConfig_DefaultProxyFromEnv verifies that an unset

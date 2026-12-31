@@ -59,9 +59,6 @@ func (f *fakeUpstreamService) LookupByUUID(ctx context.Context, uuid string) (*d
 func (f *fakeUpstreamService) LookupBulkProfiles(ctx context.Context, usernames []string) ([]*dto.ProfileResponse, error) {
 	return nil, nil
 }
-func (f *fakeUpstreamService) VerifySession(ctx context.Context, accessToken, selectedProfile, serverId string) error {
-	return nil
-}
 func (f *fakeUpstreamService) HasJoined(ctx context.Context, username, serverId string, ipAddress *string) (*dto.JoinedResponse, error) {
 	return nil, nil
 }

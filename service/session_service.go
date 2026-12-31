@@ -48,15 +48,9 @@ func NewSessionService(sessionCache cache.Cache[*model.AuthenticationSession], s
 	}
 }
 
-func (s *sessionStore) JoinServer(ctx context.Context, accessToken string, serverId string, selectedProfile string, ip string) error {
+func (s *sessionStore) JoinServer(_ context.Context, accessToken string, serverId string, selectedProfile string, ip string) error {
 	token, ok := s.tokenService.GetToken(accessToken)
-	if !ok {
-		if s.upstreamService == nil {
-			return util.NewForbiddenOperationError(util.MessageInvalidToken)
-		}
-		return s.upstreamService.VerifySession(ctx, accessToken, selectedProfile, serverId)
-	}
-	if token.GetAvailableLevel() != model.Valid ||
+	if !ok || token.GetAvailableLevel() != model.Valid ||
 		util.UnsignedString(token.SelectedProfile.Id) != selectedProfile {
 		return util.NewForbiddenOperationError(util.MessageInvalidToken)
 	}

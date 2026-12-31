@@ -99,6 +99,9 @@ java -javaagent:authlib-injector.jar=http://localhost:8080 -Dauthlibinjector.dis
 ### 7. 自定义认证服务器上游
 在配置文件中可以配置上游认证服务器的端点，也支持配置非 Mojang 官方认证服务器。
 但是若用户使用配置的上游认证服务器认证，仅能保证进服，不能保证皮肤和聊天签名可用。
+
+上游账号的游戏客户端向账号原认证服务提交 `/join`，Minecraft 服务端仍通过 Yggdrasil-Go 的 `/hasJoined` 在配置的上游中查询入服状态。Yggdrasil-Go 的 `/join` 只处理本地账号，旧配置中的 `join_url` 会自动忽略。
+
 上游认证服务器可在配置中完全关闭，关闭后将完全不验证上游，仅考虑本地账号。
 
 ### 注意事项
