@@ -36,12 +36,12 @@ import (
 // fakeUpstreamService is a minimal IUpstreamService stub used by these tests.
 // Only GetPublicKeys is exercised; the other methods are no-ops.
 type fakeUpstreamService struct {
-	mu              sync.Mutex
-	callCount       int32
-	failFirstN      int32 // number of leading calls that return an error
-	publicKeysResp  *dto.PublicKeysResponse
-	publicKeysErr   error
-	delayPerCall    time.Duration
+	mu             sync.Mutex
+	callCount      int32
+	failFirstN     int32 // number of leading calls that return an error
+	publicKeysResp *dto.PublicKeysResponse
+	publicKeysErr  error
+	delayPerCall   time.Duration
 }
 
 func (f *fakeUpstreamService) LookupProfile(ctx context.Context, profileID string, unsigned bool) (*dto.UpstreamProfileResponse, error) {
@@ -69,7 +69,13 @@ func (f *fakeUpstreamService) GetUpstreamStatus() map[string]*service.UpstreamSt
 func (f *fakeUpstreamService) GetPublicKeys(ctx context.Context) (*dto.PublicKeysResponse, error) {
 	n := atomic.AddInt32(&f.callCount, 1)
 	if f.delayPerCall > 0 {
-		time.Sleep(f.delayPerCall)
+		// 用 select 而不是裸 Sleep：真实上游客户端是尊重 context 的，
+		// stub 也必须如此，否则「调用方 context 被取消」这类用例根本测不出来。
+		select {
+		case <-time.After(f.delayPerCall):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -252,5 +258,69 @@ func TestNewHomeRouter_BadPem(t *testing.T) {
 				t.Fatalf("NewHomeRouter(%q) returned non-nil router with error %v", tc.key, err)
 			}
 		})
+	}
+}
+
+// TestPublicKeys_UpstreamFetchSurvivesClientDisconnect covers the singleflight
+// leader's context leaking into the shared upstream call: the request that wins
+// the token also owns the context, so if that one client disconnects (or its own
+// deadline fires) mid-flight, the upstream fetch is cancelled, nothing is cached
+// and every request parked behind it gets the degraded local-key-only payload —
+// leaving Minecraft clients unable to verify upstream-signed player certificates.
+// The fetch must therefore run on a context detached from the caller.
+func TestPublicKeys_UpstreamFetchSurvivesClientDisconnect(t *testing.T) {
+	fake := &fakeUpstreamService{
+		delayPerCall: 150 * time.Millisecond,
+		publicKeysResp: &dto.PublicKeysResponse{
+			ProfilePropertyKeys: []dto.PublicKeyItem{
+				{PublicKey: "UPSTREAM-PROFILE-KEY"},
+			},
+			PlayerCertificateKeys: []dto.PublicKeyItem{
+				{PublicKey: "UPSTREAM-PLAYER-KEY"},
+			},
+		},
+	}
+
+	h, err := NewHomeRouter(validMeta(), fake)
+	if err != nil {
+		t.Fatalf("NewHomeRouter returned error: %v", err)
+	}
+
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	ctx, cancel := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, "GET", "/publickeys", nil)
+	c.Request = req
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.PublicKeys(c)
+	}()
+	// 让 handler 进入上游调用后再"断线"。
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	<-done
+
+	var payload dto.PublicKeys
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("unmarshal response: %v (body=%s)", err, w.Body.String())
+	}
+	found := false
+	for _, key := range payload.ProfilePropertyKeys {
+		if key.PublicKey == "UPSTREAM-PROFILE-KEY" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("upstream key missing after client disconnect; response = %s", w.Body.String())
+	}
+
+	// 结果应当已入缓存：再来一个请求不该再打上游。
+	_, c2 := newRecorderCtx()
+	h.PublicKeys(c2)
+	if calls := fake.Calls(); calls != 1 {
+		t.Errorf("upstream called %d times, want 1 (result should have been cached)", calls)
 	}
 }

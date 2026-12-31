@@ -60,9 +60,9 @@ var blockedCIDRs = func() []*net.IPNet {
 // blockedHostnames is a lower-cased blacklist of literal host names that should
 // never be resolved for outbound, user-controlled requests.
 var blockedHostnames = map[string]struct{}{
-	"localhost":    {},
+	"localhost":     {},
 	"ip6-localhost": {},
-	"ip6-loopback": {},
+	"ip6-loopback":  {},
 }
 
 // defaultIsHostBlocked is the production policy for entry-level URL validation.

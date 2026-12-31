@@ -11,8 +11,8 @@ import (
 )
 
 var (
-	redisOnce      sync.Once
-	redisCmdable   redis.Cmdable
+	redisOnce    sync.Once
+	redisCmdable redis.Cmdable
 )
 
 func getOrCreateRedisClient(cfg *Config) redis.Cmdable {

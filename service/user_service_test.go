@@ -25,6 +25,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -34,6 +35,7 @@ import (
 	"yggdrasil-go/util"
 
 	"github.com/google/uuid"
+	lru "github.com/hashicorp/golang-lru"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
@@ -533,22 +535,11 @@ func TestGenerateOneKeyPairSuccess(t *testing.T) {
 // permanently break getProfileKey). Instead it should back off, retry, and
 // eventually deliver a key pair once generation succeeds again.
 func TestGenKeyPairRecoversFromFailureWithoutClosingChannel(t *testing.T) {
-	// Save and restore package-level injection points.
-	origFn := generateOneKeyPairFn
-	origDelay := genKeyPairRetryDelay
-	defer func() {
-		generateOneKeyPairFn = origFn
-		genKeyPairRetryDelay = origDelay
-	}()
-
-	// Shrink the back-off so the test is fast.
-	genKeyPairRetryDelay = time.Millisecond
-
 	// First two calls fail, third succeeds. If the goroutine panics or closes
 	// the channel on failure, the receive below will observe ok=false or the
-	// test will crash.
+	// test will crash. The back-off is shrunk so the test is fast.
 	var calls int32
-	generateOneKeyPairFn = func() (ProfileKeyPair, error) {
+	restore := setGenKeyPairHooksForTest(func() (ProfileKeyPair, error) {
 		n := atomic.AddInt32(&calls, 1)
 		if n <= 2 {
 			return ProfileKeyPair{}, errors.New("synthetic rsa failure")
@@ -557,7 +548,8 @@ func TestGenKeyPairRecoversFromFailureWithoutClosingChannel(t *testing.T) {
 			PrivateKey: "test-private",
 			PublicKey:  "test-public",
 		}, nil
-	}
+	}, time.Millisecond)
+	defer restore()
 
 	// Build a minimal userServiceImpl and run genKeyPair in a goroutine.
 	u := &userServiceImpl{
@@ -589,16 +581,8 @@ func TestGenKeyPairRecoversFromFailureWithoutClosingChannel(t *testing.T) {
 // goroutine here — the channel was never closed and getProfileKey blocks
 // forever on <-u.keyPairCh, turning "crash the process" into "silent hang".
 func TestGenKeyPairRecoversFromPanicWithoutHanging(t *testing.T) {
-	origFn := generateOneKeyPairFn
-	origDelay := genKeyPairRetryDelay
-	defer func() {
-		generateOneKeyPairFn = origFn
-		genKeyPairRetryDelay = origDelay
-	}()
-	genKeyPairRetryDelay = time.Millisecond
-
 	var calls int32
-	generateOneKeyPairFn = func() (ProfileKeyPair, error) {
+	restore := setGenKeyPairHooksForTest(func() (ProfileKeyPair, error) {
 		n := atomic.AddInt32(&calls, 1)
 		if n <= 2 {
 			panic("synthetic rsa panic")
@@ -607,7 +591,8 @@ func TestGenKeyPairRecoversFromPanicWithoutHanging(t *testing.T) {
 			PrivateKey: "after-panic-private",
 			PublicKey:  "after-panic-public",
 		}, nil
-	}
+	}, time.Millisecond)
+	defer restore()
 
 	u := &userServiceImpl{
 		keyPairCh: make(chan dto.ProfileKeyPair, 1),
@@ -710,4 +695,46 @@ func containsMiddle(s, substr string) bool {
 		}
 	}
 	return false
+}
+
+// TestAllowSharesOneLimiterOnColdKey covers a read-modify-write hole in allow():
+// Get-miss → NewLimiter → Add is not atomic, so a burst of concurrent requests
+// on a key that is not in the LRU yet each built their own full bucket and each
+// got a token — the last Add then won, discarding the tokens the others had
+// consumed. For allowIP (burst 10) that means one cold start could admit far
+// more than 10 bcrypt-amplified login attempts. golang-lru is mutex-protected,
+// so this never showed up under -race; only the admitted count betrays it.
+func TestAllowSharesOneLimiterOnColdKey(t *testing.T) {
+	limitCache, err := lru.New(128)
+	if err != nil {
+		t.Fatalf("lru.New: %v", err)
+	}
+	u := &userServiceImpl{limitLruCache: limitCache}
+
+	const (
+		burst      = 3
+		goroutines = 64
+	)
+	// 0.1 rps：测试窗口内不会有令牌再生，放行数应当严格等于 burst。
+	var (
+		allowed int32
+		wg      sync.WaitGroup
+	)
+	start := make(chan struct{})
+	wg.Add(goroutines)
+	for i := 0; i < goroutines; i++ {
+		go func() {
+			defer wg.Done()
+			<-start
+			if u.allow("cold-key", 0.1, burst) {
+				atomic.AddInt32(&allowed, 1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if got := atomic.LoadInt32(&allowed); got > burst {
+		t.Errorf("allow() admitted %d of %d concurrent requests, want at most burst=%d", got, goroutines, burst)
+	}
 }

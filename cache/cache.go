@@ -21,8 +21,8 @@ type IndexedCache[V any] interface {
 // Config holds cache backend configuration.
 type Config struct {
 	Driver        string `ini:"cache_driver"`
-	RedisMode     string `ini:"redis_mode"`     // standalone, sentinel, cluster
-	RedisAddress  string `ini:"redis_address"`   // standalone/sentinel: single addr; cluster: comma-separated
+	RedisMode     string `ini:"redis_mode"`    // standalone, sentinel, cluster
+	RedisAddress  string `ini:"redis_address"` // standalone/sentinel: single addr; cluster: comma-separated
 	RedisPassword string `ini:"redis_password"`
 	RedisDB       int    `ini:"redis_db"`
 	RedisPrefix   string `ini:"redis_key_prefix"`

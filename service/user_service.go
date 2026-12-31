@@ -34,6 +34,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 	"yggdrasil-go/cache"
 	"yggdrasil-go/dto"
@@ -532,8 +533,20 @@ func (u *userServiceImpl) allow(key string, rps rate.Limit, burst int) bool {
 		}
 		u.limitLruCache.Remove(key)
 	}
+	// 冷键上的并发必须共用同一个 limiter：Get-miss 后各自 NewLimiter 再 Add，
+	// 最后一次 Add 会覆盖掉前面那些已经被消耗过令牌的桶，于是 N 个并发请求
+	// 各自拿到满桶，实际放行量远超配置的 burst（对 allowIP 而言就是一次冷启动
+	// 能塞进远多于 10 次的 bcrypt 校验）。PeekOrAdd 在 LRU 自己的锁里完成
+	// 「已存在就返回既有值，否则写入」，让创建这一步变成原子的。
 	limiter := rate.NewLimiter(rps, burst)
-	u.limitLruCache.Add(key, limiter)
+	if previous, existed, _ := u.limitLruCache.PeekOrAdd(key, limiter); existed {
+		if winner, ok := previous.(*rate.Limiter); ok {
+			limiter = winner
+		} else {
+			// 键上存着非 limiter 的脏值，覆盖成我们的。
+			u.limitLruCache.Add(key, limiter)
+		}
+	}
 	return limiter.Allow()
 }
 
@@ -580,14 +593,38 @@ func (u *userServiceImpl) getProfileKey(profileId uuid.UUID) (*ProfileKeyPair, e
 	}
 }
 
-// genKeyPairRetryDelay is the back-off applied between failed key generation
-// attempts. Declared as a var so tests can shorten it.
-var genKeyPairRetryDelay = 100 * time.Millisecond
+// genKeyPairRetryDelay is the back-off (in nanoseconds) applied between failed
+// key generation attempts. Tests shorten it via setGenKeyPairHooksForTest.
+var genKeyPairRetryDelay atomic.Int64
 
-// generateOneKeyPairFn produces a single RSA key pair. It is declared as a
-// package-level variable so tests can inject failures without touching the real
-// crypto stack.
-var generateOneKeyPairFn = generateOneKeyPair
+// generateOneKeyPairFn produces a single RSA key pair. It is swappable so tests
+// can inject failures without touching the real crypto stack.
+//
+// 两者都用原子存取而不是裸变量：genKeyPair 的后台 goroutine 一旦启动就不会
+// 退出，前一个测试留下的 goroutine 会在后一个测试改写这两个钩子的同时继续
+// 读它们，裸变量在 go test -race 下必然被判成数据竞争（util.IsHostBlocked
+// 之前踩过同一个坑，也是改成 atomic 解决的）。
+var generateOneKeyPairFn atomic.Pointer[func() (ProfileKeyPair, error)]
+
+func init() {
+	genKeyPairRetryDelay.Store(int64(100 * time.Millisecond))
+	var defaultFn func() (ProfileKeyPair, error) = generateOneKeyPair
+	generateOneKeyPairFn.Store(&defaultFn)
+}
+
+// setGenKeyPairHooksForTest swaps the key pair generator and its retry delay,
+// returning a func that restores both. Test-only helper; it lives here so the
+// atomic access pattern stays in one place.
+func setGenKeyPairHooksForTest(fn func() (ProfileKeyPair, error), delay time.Duration) (restore func()) {
+	prevFn := generateOneKeyPairFn.Load()
+	prevDelay := genKeyPairRetryDelay.Load()
+	generateOneKeyPairFn.Store(&fn)
+	genKeyPairRetryDelay.Store(int64(delay))
+	return func() {
+		generateOneKeyPairFn.Store(prevFn)
+		genKeyPairRetryDelay.Store(prevDelay)
+	}
+}
 
 // generateOneKeyPair generates a single RSA-2048 key pair encoded as PEM
 // strings. Extracted from genKeyPair so the failure path is testable and so
@@ -630,16 +667,16 @@ func (u *userServiceImpl) genKeyPair() {
 			defer func() {
 				if r := recover(); r != nil {
 					log.Printf("genKeyPair: recovered from panic: %v (retrying)", r)
-					time.Sleep(genKeyPairRetryDelay)
+					time.Sleep(time.Duration(genKeyPairRetryDelay.Load()))
 				}
 			}()
-			keyPair, err := generateOneKeyPairFn()
+			keyPair, err := (*generateOneKeyPairFn.Load())()
 			if err != nil {
 				// Log and back off, then retry. RSA generation should essentially
 				// never fail in practice; if it does we'd rather pause briefly
 				// than crash the process or close the channel.
 				log.Printf("genKeyPair: %v (retrying)", err)
-				time.Sleep(genKeyPairRetryDelay)
+				time.Sleep(time.Duration(genKeyPairRetryDelay.Load()))
 				return
 			}
 			u.keyPairCh <- keyPair

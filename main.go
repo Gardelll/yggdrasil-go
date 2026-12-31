@@ -312,7 +312,12 @@ func main() {
 		}
 	}()
 	log.Printf("已启动, 地址: %s\n", srv.Addr)
-	quit := make(chan os.Signal)
+	// 缓冲必须 >= 1：runtime 投递信号用的是非阻塞发送，无缓冲 channel 上只有
+	// 「此刻已有接收者 park 住」才送得进去。Notify 返回到下面 <-quit 真正 park
+	// 之间的那个窗口里到达的信号会被直接丢弃，而 Notify 又已经摘掉了默认的
+	// 终止行为 —— 表现为「刚起来就 docker stop / Ctrl-C 时进程毫无反应」，
+	// 优雅关闭没跑，只能等宽限期结束被 SIGKILL 硬切。
+	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
 	log.Println("关闭...")

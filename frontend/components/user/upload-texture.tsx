@@ -48,6 +48,17 @@ export default function UploadTextureForm(props: {
   const clearFileSelection = () => {
     setFilePath('')
     if (fileInputElem.current) fileInputElem.current.value = ''
+
+    // 取消选择时必须把预览用的 blob 一起收掉：只清 filePath 的话，URL 既不会被
+    // revoke（整个页面生命周期内一直占着那份文件），预览也会继续停在一张已经
+    // 不会被上传的图上 —— 尤其是切换皮肤/披风时（handleTypeChange 也走这里），
+    // 用户看到的仍是上一次选中的贴图。
+    if (!skinData) return
+    const previewUrl = type === 'cape' ? skinData.capeUrl : skinData.skinUrl
+    if (!previewUrl?.startsWith('blob:')) return
+    URL.revokeObjectURL(previewUrl)
+    // 还原成服务端当前的贴图，与上传成功后的处理保持一致。
+    fetchSkinData(appData.uuid).then(data => setSkinData(data)).catch(() => {})
   }
 
   const handleTypeChange = (event: React.ChangeEvent<HTMLInputElement>) => {

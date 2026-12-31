@@ -121,4 +121,3 @@ func TestRedisCacheTTLExpiry(t *testing.T) {
 		t.Errorf("expected miss after TTL expiry")
 	}
 }
-

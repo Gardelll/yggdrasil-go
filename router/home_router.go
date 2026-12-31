@@ -18,6 +18,7 @@
 package router
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
@@ -35,6 +36,11 @@ import (
 // before the handler refreshes it from upstream. This lets the server pick up
 // upstream key rotations / recoveries without a restart.
 const publicKeysCacheTTL = 5 * time.Minute
+
+// publicKeysUpstreamTimeout bounds the shared upstream fetch. It replaces the
+// caller's request deadline, which cannot be used once the result is shared by
+// every waiter parked in singleflight.
+const publicKeysUpstreamTimeout = 15 * time.Second
 
 type HomeRouter interface {
 	Home(c *gin.Context)
@@ -125,7 +131,14 @@ func (h *homeRouterImpl) PublicKeys(c *gin.Context) {
 		upstreamOK := true
 
 		if h.upstreamService != nil {
-			upstreamKeys, err := h.upstreamService.GetPublicKeys(c.Request.Context())
+			// 用与发起者请求解绑的 context：singleflight 下这次上游调用的结果是
+			// 所有等待者共享的，如果沿用 c.Request.Context()，抢到令牌的那个客户端
+			// 一断线（或它自己超时）就会取消上游请求，于是缓存不写、upstreamOK
+			// 变 false，同时排队的 N 个请求全部拿到只含本地公钥的降级响应 ——
+			// 客户端便无法校验上游签发的玩家证书。超时另行设定，不至于无限等待。
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), publicKeysUpstreamTimeout)
+			upstreamKeys, err := h.upstreamService.GetPublicKeys(ctx)
+			cancel()
 			if err != nil || upstreamKeys == nil {
 				upstreamOK = false
 			} else {
