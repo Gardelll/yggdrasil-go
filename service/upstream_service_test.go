@@ -196,6 +196,73 @@ func TestUpstreamHTTP500MarksUnavailable(t *testing.T) {
 	}
 }
 
+func TestHasJoinedUpstreamTimeoutTripsBreaker(t *testing.T) {
+	for _, phase := range []string{"before headers", "reading body"} {
+		t.Run(phase, func(t *testing.T) {
+			var hits atomic.Int32
+			slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				if phase == "reading body" {
+					w.WriteHeader(http.StatusOK)
+					w.(http.Flusher).Flush()
+				}
+				<-r.Context().Done()
+			}))
+			defer slow.Close()
+			healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer healthy.Close()
+
+			svc, err := NewUpstreamService(&util.UpstreamConfig{PoolSize: 2, RetryInterval: 100, RecoveryTimeout: 60000}, []*util.UpstreamServiceConfig{
+				{Id: "slow", HasJoinedURL: slow.URL, Timeout: 200},
+				{Id: "healthy", HasJoinedURL: healthy.URL, Timeout: 5000},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ctx := context.Background()
+			if profile, err := svc.HasJoined(ctx, "Alice", "test-server", nil); profile != nil || err != ErrAllUpstreamsFailed {
+				t.Fatalf("first HasJoined returned (%+v, %v), want an upstream failure", profile, err)
+			}
+			info := svc.GetUpstreamStatus()["slow"]
+			if info.Status != string(StatusUnavailable) || info.FailureCount != 1 || info.TotalRequests != 1 {
+				t.Errorf("timed-out upstream status = %+v, want unavailable after one failure", info)
+			}
+			if profile, err := svc.HasJoined(ctx, "Alice", "test-server", nil); profile != nil || err != nil {
+				t.Errorf("second HasJoined returned (%+v, %v), want a miss from the healthy upstream", profile, err)
+			}
+			if calls := hits.Load(); calls != 1 {
+				t.Errorf("timed-out upstream received %d requests, want 1", calls)
+			}
+		})
+	}
+}
+
+func TestHasJoinedCallerCancellationDoesNotTripBreaker(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		cancel()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+
+	svc, err := NewUpstreamService(&util.UpstreamConfig{PoolSize: 1, RetryInterval: 100, RecoveryTimeout: 60000}, []*util.UpstreamServiceConfig{
+		{Id: "healthy", HasJoinedURL: server.URL, Timeout: 5000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = svc.HasJoined(ctx, "Alice", "test-server", nil)
+
+	info := svc.GetUpstreamStatus()["healthy"]
+	if ctx.Err() != context.Canceled || info.Status != string(StatusAvailable) || info.FailureCount != 0 || info.TotalRequests != 1 {
+		t.Fatalf("caller cancellation left upstream status %+v, want available with one attempted request", info)
+	}
+}
+
 // TestUpstreamHTTP4xxDoesNotTripBreaker verifies that a 404 (or any other 4xx)
 // from an upstream — which is a legitimate per-request answer like "user not
 // found", not an upstream health signal — does NOT mark the upstream as

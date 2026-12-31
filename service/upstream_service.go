@@ -108,7 +108,8 @@ type UpstreamResponse struct {
 	Error      error
 	ErrorMsg   string
 
-	joinedProfile *dto.JoinedResponse
+	joinedProfile    *dto.JoinedResponse
+	transportFailure bool
 }
 
 // AggregatedResult represents the aggregated result from multiple upstreams
@@ -545,16 +546,15 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 					if resp.Error != nil {
 						upstreamResp.ErrorMsg = resp.Error.Error()
 					}
-					// Record unsuccessful attempts but only trip the breaker for responses that
-					// signal upstream health problems. 4xx like 404 is a
-					// legitimate per-request answer ("no such user/session")
-					// and must not disable the upstream for RecoveryTimeout.
 					state.mu.Lock()
 					state.TotalRequests++
 					state.TotalDuration += duration
 					state.mu.Unlock()
 
-					if isUpstreamHealthError(resp.StatusCode) {
+					// Limit transport-error tripping to hasJoined so operations
+					// like public key collection can still retry partial results.
+					if isUpstreamHealthError(resp.StatusCode) ||
+						(req.Operation == OpHasJoined && resp.transportFailure) {
 						failErr := resp.Error
 						if failErr == nil {
 							failErr = fmt.Errorf("upstream HTTP %d", resp.StatusCode)
@@ -661,15 +661,18 @@ func (u *upstreamService) doHTTPRequestWithFullURL(ctx context.Context, upstream
 		return nil, err
 	}
 
+	// The upstream's own timeout counts as a failure. A canceled caller does not.
+	transportFailure := err != nil && !errors.Is(err, ctx.Err())
 	// Convert util.HTTPResponse to UpstreamResponse
 	upstreamResp := &UpstreamResponse{
-		UpstreamID: upstream.ID,
-		Timestamp:  time.Now(),
-		StatusCode: httpResp.StatusCode,
-		Body:       httpResp.Body,
-		Duration:   httpResp.Duration,
-		IsSuccess:  httpResp.IsSuccess && httpResp.StatusCode != http.StatusNoContent,
-		Error:      httpResp.Error,
+		UpstreamID:       upstream.ID,
+		Timestamp:        time.Now(),
+		StatusCode:       httpResp.StatusCode,
+		Body:             httpResp.Body,
+		Duration:         httpResp.Duration,
+		IsSuccess:        httpResp.IsSuccess && httpResp.StatusCode != http.StatusNoContent,
+		Error:            httpResp.Error,
+		transportFailure: transportFailure,
 	}
 
 	if httpResp.Error != nil {
