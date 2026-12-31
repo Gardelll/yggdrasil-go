@@ -19,9 +19,11 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"fmt"
 	"github.com/wneessen/go-mail"
+	"net"
 	"regexp"
 	"text/template"
 	"yggdrasil-go/cache"
@@ -144,6 +146,10 @@ func NewRegTokenService(tokenCache cache.Cache[model.RegToken], smtpCfg *SmtpCon
 }
 
 func (r *regTokenServiceImpl) SendTokenEmail(tokenType RegTokenType, email string) error {
+	return r.sendTokenEmail(context.Background(), tokenType, email)
+}
+
+func (r *regTokenServiceImpl) sendTokenEmail(ctx context.Context, tokenType RegTokenType, email string) error {
 	// If SMTP is not enabled, return immediately without sending email
 	if !r.smtpEnabled {
 		return nil
@@ -224,7 +230,27 @@ func (r *regTokenServiceImpl) SendTokenEmail(tokenType RegTokenType, email strin
 		if err != nil {
 			return fmt.Errorf("failed to build smtp proxy dialer: %s", err)
 		}
-		opts = append(opts, mail.WithDialContextFunc(mail.DialContextFunc(dialContext)))
+		var proxyConn net.Conn
+		defer func() {
+			if proxyConn != nil {
+				_ = proxyConn.Close()
+			}
+		}()
+		opts = append(opts, mail.WithDialContextFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, err := dialContext(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			proxyConn = conn
+			// go-mail's dial context has a deadline, but it reads the greeting
+			// and performs EHLO/TLS/AUTH on the socket before setting its own.
+			if deadline, ok := ctx.Deadline(); ok {
+				if err := conn.SetDeadline(deadline); err != nil {
+					return nil, err
+				}
+			}
+			return conn, nil
+		}))
 	}
 
 	client, err := mail.NewClient(r.smtpServer, opts...)
@@ -234,8 +260,8 @@ func (r *regTokenServiceImpl) SendTokenEmail(tokenType RegTokenType, email strin
 	if r.smtpSsl {
 		client.SetSSL(true)
 	}
-	if err := client.DialAndSend(message); err != nil {
-		return fmt.Errorf("failed to send mail: %s", err)
+	if err := client.DialAndSendWithContext(ctx, message); err != nil {
+		return fmt.Errorf("failed to send mail: %w", err)
 	}
 	return nil
 }

@@ -45,6 +45,8 @@ export default function UserPage() {
   useServerMeta()
   const [appState, setAppState] = React.useState<AppState | null>(null)
   const [skinData, setSkinData] = React.useState<SkinData | null>(null)
+  const [texturePreview, setTexturePreview] = React.useState<Partial<SkinData> | null>(null)
+  const displayedSkin = skinData && { ...skinData, ...texturePreview }
 
   React.useEffect(() => {
     const state = loadAuthState()
@@ -142,15 +144,15 @@ export default function UserPage() {
           {/* Left: 3D preview */}
           <div className="lg:col-span-2 lg:border-r border-b lg:border-b-0 border-border flex items-center">
             <div className="h-[360px] lg:h-[480px] w-full">
-              {skinData && (
-                <SkinRender skinUrl={skinData.skinUrl} capeUrl={skinData.capeUrl} slim={skinData.slim} />
+              {displayedSkin && (
+                <SkinRender skinUrl={displayedSkin.skinUrl} capeUrl={displayedSkin.capeUrl} slim={displayedSkin.slim} />
               )}
             </div>
           </div>
 
           {/* Right: forms */}
           <div className="lg:col-span-3 px-6 min-[2560px]:px-10 py-6 min-[2560px]:py-10 space-y-8 min-[2560px]:space-y-12">
-            <UploadTextureForm appData={appState} skinData={skinData} setSkinData={setSkinData} />
+            <UploadTextureForm appData={appState} setSkinData={setSkinData} setTexturePreview={setTexturePreview} />
             <div className="h-px bg-border" />
             <ChangeProfileForm
               appData={appState}

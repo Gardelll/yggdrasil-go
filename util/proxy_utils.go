@@ -131,6 +131,15 @@ func normalizeEnvProxyURL(value string) string {
 	return "http://" + value
 }
 
+func parseProxyURL(value string) (*url.URL, error) {
+	u, err := url.Parse(value)
+	if err != nil {
+		// url.Error formats the original URL, which may contain credentials.
+		return nil, errors.New("invalid proxy URL syntax")
+	}
+	return u, nil
+}
+
 // RedactProxyForLog returns a proxy URL with userinfo stripped, suitable for logs.
 // Returns "direct" for the empty input.
 func RedactProxyForLog(proxyURL string) string {
@@ -161,9 +170,9 @@ func BuildProxyDialContext(proxyURL string, tlsConfig *tls.Config) (DialContextF
 	dial := DialContextFunc((&net.Dialer{Timeout: proxyDialTimeout}).DialContext)
 
 	if proxyURL = strings.TrimSpace(proxyURL); proxyURL != "" {
-		u, err := url.Parse(proxyURL)
+		u, err := parseProxyURL(proxyURL)
 		if err != nil {
-			return nil, fmt.Errorf("parse proxy URL: %w", err)
+			return nil, err
 		}
 		switch u.Scheme {
 		case "socks5":

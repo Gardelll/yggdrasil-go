@@ -33,32 +33,31 @@ function handleMouseDown(event: React.MouseEvent<HTMLButtonElement>) {
 
 export default function UploadTextureForm(props: {
   appData: AppState
-  skinData: SkinData | null
   setSkinData: React.Dispatch<React.SetStateAction<SkinData | null>>
+  setTexturePreview: React.Dispatch<React.SetStateAction<Partial<SkinData> | null>>
 }) {
-  const { appData, skinData, setSkinData } = props
+  const { appData, setSkinData, setTexturePreview } = props
   const [submitting, setSubmitting] = React.useState(false)
 
   const fileInputElem = React.useRef<HTMLInputElement>(null)
+  const objectURL = React.useRef<string | null>(null)
   const [filePath, setFilePath] = React.useState('')
   const [url, setUrl] = React.useState('')
   const [type, setType] = React.useState('skin')
   const [model, setModel] = React.useState('default')
 
+  const replaceObjectURL = React.useCallback((next: string | null) => {
+    if (objectURL.current) URL.revokeObjectURL(objectURL.current)
+    objectURL.current = next
+  }, [])
+
+  React.useEffect(() => () => replaceObjectURL(null), [replaceObjectURL])
+
   const clearFileSelection = () => {
     setFilePath('')
     if (fileInputElem.current) fileInputElem.current.value = ''
-
-    // 取消选择时必须把预览用的 blob 一起收掉：只清 filePath 的话，URL 既不会被
-    // revoke（整个页面生命周期内一直占着那份文件），预览也会继续停在一张已经
-    // 不会被上传的图上 —— 尤其是切换皮肤/披风时（handleTypeChange 也走这里），
-    // 用户看到的仍是上一次选中的贴图。
-    if (!skinData) return
-    const previewUrl = type === 'cape' ? skinData.capeUrl : skinData.skinUrl
-    if (!previewUrl?.startsWith('blob:')) return
-    URL.revokeObjectURL(previewUrl)
-    // 还原成服务端当前的贴图，与上传成功后的处理保持一致。
-    fetchSkinData(appData.uuid).then(data => setSkinData(data)).catch(() => {})
+    setTexturePreview(null)
+    replaceObjectURL(null)
   }
 
   const handleTypeChange = (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -69,34 +68,22 @@ export default function UploadTextureForm(props: {
 
   const handleFilePathChange = (event: React.ChangeEvent<HTMLInputElement>) => {
     setFilePath(event.target.value)
-
-    if (skinData) {
-      const oldUrl = type === 'cape' ? skinData.capeUrl : skinData.skinUrl
-      if (oldUrl?.startsWith('blob:')) {
-        URL.revokeObjectURL(oldUrl)
-      }
-    }
-
-    const fileInput = event.target
-    const fileBlob = fileInput.files?.length ? fileInput.files[0] : null
-    if (fileBlob && skinData) {
-      const data: SkinData = { ...skinData }
-      const fakeUrl = URL.createObjectURL(fileBlob)
-      if (type === 'cape') {
-        data.capeUrl = fakeUrl
-      } else {
-        data.slim = model === 'slim'
-        data.skinUrl = fakeUrl
-      }
-      setSkinData(data)
+    const file = event.target.files?.[0]
+    const previewURL = file ? URL.createObjectURL(file) : null
+    replaceObjectURL(previewURL)
+    if (!previewURL) {
+      setTexturePreview(null)
+    } else if (type === 'cape') {
+      setTexturePreview({ capeUrl: previewURL })
+    } else {
+      setTexturePreview({ skinUrl: previewURL, slim: model === 'slim' })
     }
   }
 
   const handleModelChange = (event: React.ChangeEvent<HTMLInputElement>) => {
     setModel(event.target.value)
-    if (skinData) {
-      setSkinData({ ...skinData, slim: event.target.value === 'slim' })
-    }
+    const slim = event.target.value === 'slim'
+    setTexturePreview(current => ({ ...current, slim }))
   }
 
   const uploadTexture = (event: React.FormEvent) => {
@@ -105,14 +92,16 @@ export default function UploadTextureForm(props: {
     const fileInput = fileInputElem.current
     const fileBlob = fileInput?.files?.length ? fileInput.files[0] : null
     if (filePath && fileBlob) {
+      const uploadedPreview = objectURL.current
       const formData = new FormData()
       formData.append('model', model)
       formData.append('file', fileBlob)
       axios.put(`/api/user/profile/${appData.uuid}/${type}`, formData, {
         headers: { 'Authorization': 'Bearer ' + appData.accessToken },
-      }).then(() => {
+      }).then(async () => {
         toast.success('上传成功')
-        fetchSkinData(appData.uuid).then(data => setSkinData(data))
+        setSkinData(await fetchSkinData(appData.uuid))
+        if (uploadedPreview === objectURL.current) clearFileSelection()
       }).catch(e => {
         const response = e.response
         if (response && response.data) {
@@ -124,9 +113,9 @@ export default function UploadTextureForm(props: {
     } else if (url) {
       axios.post(`/api/user/profile/${appData.uuid}/${type}`, { model, url }, {
         headers: { 'Authorization': 'Bearer ' + appData.accessToken },
-      }).then(() => {
+      }).then(async () => {
         toast.success('上传成功')
-        fetchSkinData(appData.uuid).then(data => setSkinData(data))
+        setSkinData(await fetchSkinData(appData.uuid))
       }).catch(e => {
         const response = e.response
         if (response && response.data) {
@@ -147,13 +136,13 @@ export default function UploadTextureForm(props: {
       headers: { 'Authorization': 'Bearer ' + appData.accessToken },
     }).then(() => {
       toast.success('删除成功')
-      if (skinData != null) {
+      setSkinData(current => {
+        if (!current) return current
         if (type === 'cape') {
-          setSkinData({ ...skinData, capeUrl: undefined })
-        } else {
-          setSkinData({ ...getDefaultSkin(appData.uuid), capeUrl: skinData.capeUrl })
+          return { ...current, capeUrl: undefined }
         }
-      }
+        return { ...getDefaultSkin(appData.uuid), capeUrl: current.capeUrl }
+      })
     }).catch(e => {
       const response = e.response
       if (response && response.data) {

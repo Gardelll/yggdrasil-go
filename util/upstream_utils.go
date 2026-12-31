@@ -206,9 +206,9 @@ func ValidateProxyURL(proxyURL string) error {
 	if proxyURL == "" {
 		return errors.New("proxy URL is empty")
 	}
-	u, err := url.Parse(proxyURL)
+	u, err := parseProxyURL(proxyURL)
 	if err != nil {
-		return fmt.Errorf("parse proxy URL: %w", err)
+		return err
 	}
 	if _, ok := supportedProxySchemes[u.Scheme]; !ok {
 		return fmt.Errorf("unsupported proxy scheme %q (supported: http, https, socks5)", u.Scheme)

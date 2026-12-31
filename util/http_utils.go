@@ -390,9 +390,9 @@ func BuildUpstreamHTTPClient(proxyURL string, timeout time.Duration) (*http.Clie
 		return &http.Client{Transport: transport, Timeout: timeout}, nil
 	}
 
-	u, err := url.Parse(proxyURL)
+	u, err := parseProxyURL(proxyURL)
 	if err != nil {
-		return nil, fmt.Errorf("parse proxy URL: %w", err)
+		return nil, err
 	}
 
 	switch u.Scheme {

@@ -19,9 +19,12 @@ package service
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"io"
 	"mime/quotedprintable"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -643,5 +646,61 @@ func TestSendTokenEmailReportsBrokenProxy(t *testing.T) {
 	defer mu.Unlock()
 	if len(received) != 0 {
 		t.Errorf("mail must not reach the server directly when the proxy is down, got %d message(s)", len(received))
+	}
+}
+
+func TestSendTokenEmailTimesOutWaitingForProxiedGreeting(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	tunnelReady := make(chan struct{})
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		reader := bufio.NewReader(conn)
+		req, err := http.ReadRequest(reader)
+		if err != nil || req.Method != http.MethodConnect {
+			return
+		}
+		if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			return
+		}
+		close(tunnelReady)
+		// The proxy opened the tunnel, but the upstream never sends an SMTP greeting.
+		_, _ = io.Copy(io.Discard, reader)
+	}()
+
+	svc := NewRegTokenService(cache.NewCache[model.RegToken](nil, "reg_token_proxy_timeout", 16), &SmtpConfig{
+		Enabled:          true,
+		SmtpServer:       "smtp.example.com",
+		SmtpPort:         587,
+		Proxy:            "http://" + listener.Addr().String(),
+		EmailFrom:        "noreply@example.com",
+		RegisterTemplate: `TOKEN={{.AccessToken}}`,
+	}).(*regTokenServiceImpl)
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- svc.sendTokenEmail(ctx, RegisterToken, "alice@example.com") }()
+
+	select {
+	case err := <-result:
+		select {
+		case <-tunnelReady:
+		default:
+			t.Fatalf("send returned before the CONNECT tunnel was established: %v", err)
+		}
+		var timeout net.Error
+		if !errors.As(err, &timeout) || !timeout.Timeout() {
+			t.Fatalf("want a socket timeout waiting for the greeting, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("send remained blocked after the SMTP deadline")
 	}
 }

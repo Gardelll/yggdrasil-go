@@ -27,6 +27,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -191,8 +192,8 @@ type IUpstreamService interface {
 	// HasJoined checks if a player has joined a server
 	HasJoined(ctx context.Context, username, serverId string, ipAddress *string) (*dto.JoinedResponse, error)
 
-	// GetPublicKeys retrieves the public keys from upstream
-	GetPublicKeys(ctx context.Context) (*dto.PublicKeysResponse, error)
+	// GetPublicKeys retrieves the available keys and reports whether every configured upstream supplied keys.
+	GetPublicKeys(ctx context.Context) (keys *dto.PublicKeysResponse, complete bool, err error)
 
 	// GetUpstreamStatus returns the status of all upstream services (for monitoring)
 	GetUpstreamStatus() map[string]*UpstreamStatusInfo
@@ -955,10 +956,10 @@ func (u *upstreamService) HasJoined(ctx context.Context, username, serverId stri
 
 // GetPublicKeys retrieves the public keys from upstream
 // Strategy: WaitAll to collect and merge public keys from all upstreams (supports multiple different auth services)
-func (u *upstreamService) GetPublicKeys(ctx context.Context) (*dto.PublicKeysResponse, error) {
+func (u *upstreamService) GetPublicKeys(ctx context.Context) (*dto.PublicKeysResponse, bool, error) {
 	// Partial degraded mode: public keys MUST come from upstream
 	if u.degradedMode {
-		return nil, errors.New("public keys service unavailable: no upstream services configured")
+		return nil, false, errors.New("public keys service unavailable: no upstream services configured")
 	}
 
 	u.incrementRequestCounter()
@@ -971,9 +972,11 @@ func (u *upstreamService) GetPublicKeys(ctx context.Context) (*dto.PublicKeysRes
 		Deadline:    time.Now().Add(30 * time.Second),
 	}
 
-	// Acquire pool permit
+	// The operation deadline also bounds waiting for a pool permit.
+	ctx, cancel := context.WithDeadline(ctx, req.Deadline)
+	defer cancel()
 	if err := u.pool.Acquire(ctx); err != nil {
-		return nil, fmt.Errorf("failed to acquire pool permit: %w", err)
+		return nil, false, fmt.Errorf("failed to acquire pool permit: %w", err)
 	}
 	defer u.pool.Release()
 
@@ -987,7 +990,7 @@ func (u *upstreamService) GetPublicKeys(ctx context.Context) (*dto.PublicKeysRes
 	u.logRequest(req, result)
 
 	if !result.IsSuccess {
-		return nil, result.Error
+		return nil, false, result.Error
 	}
 
 	// Merge public keys from all successful upstreams
@@ -998,6 +1001,7 @@ func (u *upstreamService) GetPublicKeys(ctx context.Context) (*dto.PublicKeysRes
 
 	profileKeyMap := make(map[string]dto.PublicKeyItem) // Deduplicate by public key string
 	playerKeyMap := make(map[string]dto.PublicKeyItem)
+	upstreamsWithKeys := 0
 
 	for _, resp := range result.AllResults {
 		if !resp.IsSuccess {
@@ -1009,19 +1013,24 @@ func (u *upstreamService) GetPublicKeys(ctx context.Context) (*dto.PublicKeysRes
 			log.Printf("Warning: failed to parse public keys from %s: %v", resp.UpstreamID, err)
 			continue
 		}
-
+		hasKeys := false
 		// Merge profile property keys (deduplicate by public key value)
 		for _, key := range keysResp.ProfilePropertyKeys {
-			if _, exists := profileKeyMap[key.PublicKey]; !exists {
+			if strings.TrimSpace(key.PublicKey) != "" {
+				hasKeys = true
 				profileKeyMap[key.PublicKey] = key
 			}
 		}
 
 		// Merge player certificate keys (deduplicate by public key value)
 		for _, key := range keysResp.PlayerCertificateKeys {
-			if _, exists := playerKeyMap[key.PublicKey]; !exists {
+			if strings.TrimSpace(key.PublicKey) != "" {
+				hasKeys = true
 				playerKeyMap[key.PublicKey] = key
 			}
+		}
+		if hasKeys {
+			upstreamsWithKeys++
 		}
 	}
 
@@ -1034,10 +1043,10 @@ func (u *upstreamService) GetPublicKeys(ctx context.Context) (*dto.PublicKeysRes
 	}
 
 	if len(mergedKeys.ProfilePropertyKeys) == 0 && len(mergedKeys.PlayerCertificateKeys) == 0 {
-		return nil, errors.New("no public keys retrieved from any upstream")
+		return nil, false, errors.New("no public keys retrieved from any upstream")
 	}
 
-	return mergedKeys, nil
+	return mergedKeys, upstreamsWithKeys == len(u.upstreams), nil
 }
 
 // LookupByName queries a single player profile by username

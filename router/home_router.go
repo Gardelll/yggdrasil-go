@@ -37,11 +37,6 @@ import (
 // upstream key rotations / recoveries without a restart.
 const publicKeysCacheTTL = 5 * time.Minute
 
-// publicKeysUpstreamTimeout bounds the shared upstream fetch. It replaces the
-// caller's request deadline, which cannot be used once the result is shared by
-// every waiter parked in singleflight.
-const publicKeysUpstreamTimeout = 15 * time.Second
-
 type HomeRouter interface {
 	Home(c *gin.Context)
 	PublicKeys(c *gin.Context)
@@ -108,12 +103,6 @@ func (h *homeRouterImpl) storeCached(pk *dto.PublicKeys) {
 	h.cacheMu.Unlock()
 }
 
-// publicKeysResult 是 singleflight 合并并发请求时的返回值。pk 始终非 nil。
-type publicKeysResult struct {
-	pk         *dto.PublicKeys
-	upstreamOK bool
-}
-
 func (h *homeRouterImpl) PublicKeys(c *gin.Context) {
 	if cached := h.loadCached(); cached != nil {
 		c.JSON(http.StatusOK, cached)
@@ -125,23 +114,16 @@ func (h *homeRouterImpl) PublicKeys(c *gin.Context) {
 	v, _, _ := h.sf.Do("publickeys", func() (interface{}, error) {
 		// Double-check：等到 singleflight 取得令牌时缓存可能已被先到者写入。
 		if cached := h.loadCached(); cached != nil {
-			return publicKeysResult{pk: cached, upstreamOK: true}, nil
+			return cached, nil
 		}
 		publicKeys := dto.PublicKeys{}
-		upstreamOK := true
+		cacheable := true
 
 		if h.upstreamService != nil {
-			// 用与发起者请求解绑的 context：singleflight 下这次上游调用的结果是
-			// 所有等待者共享的，如果沿用 c.Request.Context()，抢到令牌的那个客户端
-			// 一断线（或它自己超时）就会取消上游请求，于是缓存不写、upstreamOK
-			// 变 false，同时排队的 N 个请求全部拿到只含本地公钥的降级响应 ——
-			// 客户端便无法校验上游签发的玩家证书。超时另行设定，不至于无限等待。
-			ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), publicKeysUpstreamTimeout)
-			upstreamKeys, err := h.upstreamService.GetPublicKeys(ctx)
-			cancel()
-			if err != nil || upstreamKeys == nil {
-				upstreamOK = false
-			} else {
+			// The service bounds this shared fetch independently of the initiating request.
+			upstreamKeys, complete, err := h.upstreamService.GetPublicKeys(context.WithoutCancel(c.Request.Context()))
+			cacheable = err == nil && upstreamKeys != nil && complete
+			if err == nil && upstreamKeys != nil {
 				for _, key := range upstreamKeys.ProfilePropertyKeys {
 					publicKeys.ProfilePropertyKeys = append(publicKeys.ProfilePropertyKeys, dto.KeyPair{
 						PublicKey: key.PublicKey,
@@ -158,12 +140,10 @@ func (h *homeRouterImpl) PublicKeys(c *gin.Context) {
 		publicKeys.ProfilePropertyKeys = append(publicKeys.ProfilePropertyKeys, h.myPubKey)
 		publicKeys.PlayerCertificateKeys = append(publicKeys.PlayerCertificateKeys, h.myPubKey)
 
-		result := publicKeysResult{pk: &publicKeys, upstreamOK: upstreamOK}
-		if upstreamOK {
+		if cacheable {
 			h.storeCached(&publicKeys)
 		}
-		return result, nil
+		return &publicKeys, nil
 	})
-	result := v.(publicKeysResult)
-	c.JSON(http.StatusOK, result.pk)
+	c.JSON(http.StatusOK, v.(*dto.PublicKeys))
 }

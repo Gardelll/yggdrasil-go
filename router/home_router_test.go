@@ -23,6 +23,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -31,6 +32,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"yggdrasil-go/dto"
 	"yggdrasil-go/service"
+	"yggdrasil-go/util"
 )
 
 // fakeUpstreamService is a minimal IUpstreamService stub used by these tests.
@@ -42,6 +44,7 @@ type fakeUpstreamService struct {
 	publicKeysResp *dto.PublicKeysResponse
 	publicKeysErr  error
 	delayPerCall   time.Duration
+	onFetch        func(context.Context)
 }
 
 func (f *fakeUpstreamService) LookupProfile(ctx context.Context, profileID string, unsigned bool) (*dto.UpstreamProfileResponse, error) {
@@ -66,26 +69,29 @@ func (f *fakeUpstreamService) GetUpstreamStatus() map[string]*service.UpstreamSt
 	return nil
 }
 
-func (f *fakeUpstreamService) GetPublicKeys(ctx context.Context) (*dto.PublicKeysResponse, error) {
+func (f *fakeUpstreamService) GetPublicKeys(ctx context.Context) (*dto.PublicKeysResponse, bool, error) {
 	n := atomic.AddInt32(&f.callCount, 1)
+	if n == 1 && f.onFetch != nil {
+		f.onFetch(ctx)
+	}
 	if f.delayPerCall > 0 {
 		// 用 select 而不是裸 Sleep：真实上游客户端是尊重 context 的，
 		// stub 也必须如此，否则「调用方 context 被取消」这类用例根本测不出来。
 		select {
 		case <-time.After(f.delayPerCall):
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if n <= f.failFirstN {
 		if f.publicKeysErr != nil {
-			return nil, f.publicKeysErr
+			return nil, false, f.publicKeysErr
 		}
-		return nil, errors.New("transient upstream failure")
+		return nil, false, errors.New("transient upstream failure")
 	}
-	return f.publicKeysResp, nil
+	return f.publicKeysResp, true, nil
 }
 
 func (f *fakeUpstreamService) Calls() int32 {
@@ -168,9 +174,56 @@ func TestPublicKeys_DoesNotCacheUpstreamFailure(t *testing.T) {
 	}
 }
 
-// TestPublicKeys_CachesUpstreamSuccess verifies that a successful upstream
-// response is cached (no duplicate upstream call on the immediately
-// following request).
+func TestPublicKeys_RetriesPartialResponseAfterUpstreamTimeout(t *testing.T) {
+	var slowCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" && slowCalls.Add(1) == 1 {
+			<-r.Context().Done()
+			return
+		}
+		_ = json.NewEncoder(w).Encode(dto.PublicKeysResponse{
+			PlayerCertificateKeys: []dto.PublicKeyItem{{PublicKey: r.URL.Path}},
+		})
+	}))
+	t.Cleanup(upstream.Close)
+	svc, err := service.NewUpstreamService(&util.UpstreamConfig{
+		PoolSize: 2, RetryInterval: 100, RecoveryTimeout: 600000,
+	}, []*util.UpstreamServiceConfig{
+		{Id: "fast", PublicKeysURL: upstream.URL + "/fast", Timeout: 5000},
+		{Id: "slow", PublicKeysURL: upstream.URL + "/slow", Timeout: 200},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewHomeRouter(validMeta(), svc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertUpstreamKeys := func(wantSlow bool) {
+		t.Helper()
+		w, c := newRecorderCtx()
+		h.PublicKeys(c)
+		var body dto.PublicKeys
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode public keys: %v", err)
+		}
+		hasKey := func(key string) bool {
+			return slices.ContainsFunc(body.PlayerCertificateKeys, func(k dto.KeyPair) bool { return k.PublicKey == key })
+		}
+		if !hasKey("/fast") || hasKey("/slow") != wantSlow {
+			t.Fatalf("unexpected keys (want slow key: %t): %+v", wantSlow, body.PlayerCertificateKeys)
+		}
+	}
+	assertUpstreamKeys(false)
+	assertUpstreamKeys(true)
+	assertUpstreamKeys(true)
+	if got := slowCalls.Load(); got != 2 {
+		t.Fatalf("slow upstream got %d calls, want 2 (partial response retried, complete response cached)", got)
+	}
+}
+
+// TestPublicKeys_CachesUpstreamSuccess verifies that a complete response can be reused.
 func TestPublicKeys_CachesUpstreamSuccess(t *testing.T) {
 	fake := &fakeUpstreamService{
 		publicKeysResp: &dto.PublicKeysResponse{
@@ -269,8 +322,15 @@ func TestNewHomeRouter_BadPem(t *testing.T) {
 // leaving Minecraft clients unable to verify upstream-signed player certificates.
 // The fetch must therefore run on a context detached from the caller.
 func TestPublicKeys_UpstreamFetchSurvivesClientDisconnect(t *testing.T) {
+	fetchStarted := make(chan struct{})
 	fake := &fakeUpstreamService{
 		delayPerCall: 150 * time.Millisecond,
+		onFetch: func(ctx context.Context) {
+			if _, ok := ctx.Deadline(); ok {
+				t.Error("router imposed a deadline on the service's shared fetch")
+			}
+			close(fetchStarted)
+		},
 		publicKeysResp: &dto.PublicKeysResponse{
 			ProfilePropertyKeys: []dto.PublicKeyItem{
 				{PublicKey: "UPSTREAM-PROFILE-KEY"},
@@ -298,8 +358,7 @@ func TestPublicKeys_UpstreamFetchSurvivesClientDisconnect(t *testing.T) {
 		defer close(done)
 		h.PublicKeys(c)
 	}()
-	// 让 handler 进入上游调用后再"断线"。
-	time.Sleep(20 * time.Millisecond)
+	<-fetchStarted
 	cancel()
 	<-done
 

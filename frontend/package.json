@@ -5,7 +5,8 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "start": "next start"
+    "start": "next start",
+    "test": "tsx --test components/user/upload-texture.test.jsx"
   },
   "dependencies": {
     "@radix-ui/react-collapsible": "^1.1.12",
@@ -34,7 +35,9 @@
     "@types/react": "^19.2.14",
     "@types/react-dom": "^19.2.3",
     "@types/three": "^0.183.1",
+    "jsdom": "^26.1.0",
     "tailwindcss": "^4.2.1",
+    "tsx": "^4.23.18",
     "typescript": "^5.9.3"
   },
   "packageManager": "yarn@4.13.0"

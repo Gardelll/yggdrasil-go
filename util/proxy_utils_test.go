@@ -305,6 +305,38 @@ func TestResolveProxyWithEnv(t *testing.T) {
 	}
 }
 
+func TestMalformedProxyErrorsOmitCredentials(t *testing.T) {
+	const proxy = "http://test-proxy-user:test-proxy-password@localhost:invalid"
+	clearProxyEnv(t)
+	t.Setenv("SMTP_PROXY", proxy)
+	_, configSource, configErr := ResolveProxyWithEnv(proxy, SMTPProxyEnvVars)
+	_, envSource, envErr := ResolveProxyWithEnv("", SMTPProxyEnvVars)
+	_, smtpDialErr := BuildProxyDialContext(proxy, nil)
+	_, upstreamDialErr := BuildUpstreamHTTPClient(proxy, time.Second)
+	if configSource != ProxySourceConfig || envSource != "SMTP_PROXY" {
+		t.Fatalf("error sources = %q and %q, want config and SMTP_PROXY", configSource, envSource)
+	}
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"configured proxy", configErr},
+		{"environment proxy", envErr},
+		{"SMTP dialer", smtpDialErr},
+		{"upstream HTTP client", upstreamDialErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.err == nil {
+				t.Fatal("malformed proxy URL was accepted")
+			}
+			if strings.Contains(tc.err.Error(), "test-proxy-user") || strings.Contains(tc.err.Error(), "test-proxy-password") {
+				t.Errorf("proxy error includes credentials: %v", tc.err)
+			}
+		})
+	}
+}
+
 func TestBuildProxyDialContext_Direct(t *testing.T) {
 	echo := startEchoServer(t)
 	dial, err := BuildProxyDialContext("", nil)
