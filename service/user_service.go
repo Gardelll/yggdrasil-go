@@ -504,26 +504,18 @@ func (u *userServiceImpl) QueryProfile(ctx context.Context, profileId uuid.UUID,
 	}
 }
 
-func (u *userServiceImpl) ProfileKey(accessToken string) (resp *ProfileKeyResponse, err error) {
+func (u *userServiceImpl) ProfileKey(accessToken string) (*ProfileKeyResponse, error) {
 	token, ok := u.tokenService.GetToken(accessToken)
-	var profileId uuid.UUID
-	if ok && token.GetAvailableLevel() == model.Valid {
-		profileId = token.SelectedProfile.Id
-	} else {
-		id, _, err := util.ParseOfficialToken(accessToken)
-		if err != nil {
-			id = util.UnsignedString(uuid.NewMD5(uuid.Nil, []byte(accessToken)))
-		}
-		profileId, err = util.ToUUID(id)
-		if err != nil {
-			return nil, err
-		}
+	if !ok || token.GetAvailableLevel() != model.Valid {
+		err := util.NewForbiddenOperationError(util.MessageInvalidToken)
+		err.Status = http.StatusUnauthorized
+		return nil, err
 	}
-	resp = new(ProfileKeyResponse)
+	resp := new(ProfileKeyResponse)
 	now := time.Now().UTC()
 	resp.RefreshedAfter = now
 	resp.ExpiresAt = now.Add(90 * 24 * time.Hour)
-	keyPair, err := u.getProfileKey(profileId)
+	keyPair, err := u.getProfileKey(token.SelectedProfile.Id)
 	if err != nil {
 		return nil, err
 	}
@@ -546,14 +538,14 @@ func (u *userServiceImpl) SendEmail(email string, tokenType RegTokenType, ip str
 			ErrorMessage: "Forbidden",
 		}
 	}
-	var count int64
-	if err := u.db.Table("users").Where("email = ?", email).Count(&count).Error; err != nil {
+	var user model.User
+	if err := u.db.Select("email", "password_reset_version").Where("email = ?", email).Take(&user).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return util.NewForbiddenOperationError("user not found")
+		}
 		return util.NewIllegalArgumentError(err.Error())
 	}
-	if count == 0 {
-		return util.NewForbiddenOperationError("user not found")
-	}
-	return u.regTokenService.SendTokenEmail(tokenType, email)
+	return u.regTokenService.SendTokenEmail(tokenType, user.Email, user.PasswordResetVersion)
 }
 
 func (u *userServiceImpl) VerifyEmail(accessToken string) error {
@@ -589,29 +581,45 @@ func (u *userServiceImpl) ResetPassword(email string, password string, accessTok
 	if len(password) > 72 { // bcrypt's maximum input length is in bytes.
 		return util.NewIllegalArgumentError("bad format(password too long)")
 	}
-	tokenEmail, err := u.regTokenService.CheckToken(accessToken, ResetPasswordToken)
+	token, err := u.regTokenService.CheckToken(accessToken, ResetPasswordToken)
 	if err != nil {
 		return err
 	}
-	if tokenEmail != email {
+	if token.Email != user.Email {
 		return util.NewIllegalArgumentError("email invalid")
+	}
+	if token.PasswordResetVersion != user.PasswordResetVersion {
+		return util.NewIllegalArgumentError(util.MessageInvalidToken)
 	}
 
 	hashedPass, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return err
 	}
-	return u.db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(&user).Updates(model.User{EmailVerified: true, Password: string(hashedPass)}).Error; err != nil {
-			return err
+	err = u.db.Transaction(func(tx *gorm.DB) error {
+		updated := tx.Model(&user).Where("password_reset_version = ?", token.PasswordResetVersion).Updates(map[string]any{
+			"email_verified":         true,
+			"password":               string(hashedPass),
+			"password_reset_version": gorm.Expr("password_reset_version + 1"),
+		})
+		if updated.Error != nil {
+			return updated.Error
+		}
+		if updated.RowsAffected != 1 {
+			return util.NewIllegalArgumentError(util.MessageInvalidToken)
 		}
 		if err := u.tokenService.RemoveAll(user.ID); err != nil {
 			return sessionStorageError("Unable to revoke sessions during password reset. Try again.", err)
 		}
-		// Roll back the password write if a concurrent reset already used the token.
-		_, err := u.regTokenService.VerifyToken(accessToken, ResetPasswordToken)
+		_, err := u.regTokenService.CheckToken(accessToken, ResetPasswordToken)
 		return err
 	})
+	if err != nil {
+		return err
+	}
+	// The committed version invalidates every earlier link even if cache cleanup fails.
+	_, _ = u.regTokenService.VerifyToken(accessToken, ResetPasswordToken)
+	return nil
 }
 
 // allow looks up (or creates) a token-bucket limiter for the given cache key
@@ -673,7 +681,8 @@ func (u *userServiceImpl) allowEmail(key string) bool {
 }
 
 func (u *userServiceImpl) getProfileKey(profileId uuid.UUID) (*ProfileKeyPair, error) {
-	key := util.UnsignedString(profileId)
+	// Entries from the old namespace may have been returned without authentication.
+	key := "authenticated:" + util.UnsignedString(profileId)
 	if keyPair, ok := u.profileKeyCache.Get(key); ok {
 		return keyPair, nil
 	}

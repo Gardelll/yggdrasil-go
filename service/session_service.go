@@ -50,26 +50,19 @@ func NewSessionService(sessionCache cache.Cache[*model.AuthenticationSession], s
 
 func (s *sessionStore) JoinServer(ctx context.Context, accessToken string, serverId string, selectedProfile string, ip string) error {
 	token, ok := s.tokenService.GetToken(accessToken)
-	if ok {
-		if token.GetAvailableLevel() != model.Valid ||
-			util.UnsignedString(token.SelectedProfile.Id) != selectedProfile {
+	if !ok {
+		if s.upstreamService == nil {
 			return util.NewForbiddenOperationError(util.MessageInvalidToken)
 		}
-		session := model.NewAuthenticationSession(serverId, token, ip)
-		if err := s.sessionCache.Set(serverId, &session, sessionTTL); err != nil {
-			return sessionStorageError("Unable to record the join session. Try again.", err)
-		}
-	} else {
-		// Use upstream service if configured (tasks.md T018)
-		// Forward the join request to upstream authentication service
-		// Pass all parameters from the original API request
-		if s.upstreamService != nil {
-			err := s.upstreamService.VerifySession(ctx, accessToken, selectedProfile, serverId)
-			if err != nil {
-				return err
-			}
-		}
-		// Note: In degraded mode (no upstream), session verification is skipped
+		return s.upstreamService.VerifySession(ctx, accessToken, selectedProfile, serverId)
+	}
+	if token.GetAvailableLevel() != model.Valid ||
+		util.UnsignedString(token.SelectedProfile.Id) != selectedProfile {
+		return util.NewForbiddenOperationError(util.MessageInvalidToken)
+	}
+	session := model.NewAuthenticationSession(serverId, token, ip)
+	if err := s.sessionCache.Set(serverId, &session, sessionTTL); err != nil {
+		return sessionStorageError("Unable to record the join session. Try again.", err)
 	}
 	return nil
 }

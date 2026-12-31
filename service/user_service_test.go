@@ -342,6 +342,134 @@ func TestResetPasswordKeepsTokenWhenPasswordIsInvalid(t *testing.T) {
 	}
 }
 
+func TestResetPasswordRejectsOtherOutstandingLinks(t *testing.T) {
+	u := newLoginTestService(t).(*userServiceImpl)
+	user := model.User{ID: uuid.New(), Email: "reset@example.com", ProfileName: "ResetUser"}
+	if err := u.db.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	tokens := &recordedResetTokenCache{Cache: cache.NewMemoryCache[model.RegToken](16)}
+	var (
+		mu       sync.Mutex
+		messages []string
+	)
+	host, port, stop := startFakeSMTPServer(t, &messages, &mu)
+	defer stop()
+	u.regTokenService = NewRegTokenService(tokens, &SmtpConfig{
+		Enabled:               true,
+		SmtpServer:            host,
+		SmtpPort:              port,
+		EmailFrom:             "noreply@example.com",
+		ResetPasswordTemplate: `TOKEN={{.AccessToken}}`,
+	})
+	newLink := func() string {
+		t.Helper()
+		token := model.NewRegToken(user.Email)
+		token.Type = uint(ResetPasswordToken)
+		if err := tokens.Set(token.AccessToken, token, regTokenTTL); err != nil {
+			t.Fatal(err)
+		}
+		return token.AccessToken
+	}
+	older, newer := newLink(), newLink()
+	if err := u.ResetPassword(user.Email, "new-password", newer); err != nil {
+		t.Fatal(err)
+	}
+	if err := u.ResetPassword(user.Email, "another-password", older); err == nil || err.Error() != util.MessageInvalidToken {
+		t.Fatalf("reset with the outstanding link returned %v, want invalid token", err)
+	}
+	if err := u.SendEmail(user.Email, ResetPasswordToken, "192.0.2.10"); err != nil {
+		t.Fatalf("issue a link after reset: %v", err)
+	}
+	if tokens.last.PasswordResetVersion != 1 {
+		t.Fatalf("new link was issued for version %d, want 1", tokens.last.PasswordResetVersion)
+	}
+	if err := u.ResetPassword(user.Email, "another-password", tokens.last.AccessToken); err != nil {
+		t.Fatalf("reset with a newly issued link: %v", err)
+	}
+}
+
+type recordedResetTokenCache struct {
+	cache.Cache[model.RegToken]
+	last model.RegToken
+}
+
+func (c *recordedResetTokenCache) Set(key string, token model.RegToken, ttl time.Duration) error {
+	c.last = token
+	return c.Cache.Set(key, token, ttl)
+}
+
+type synchronizedResetChecks struct {
+	RegTokenService
+	checks atomic.Int32
+	ready  chan struct{}
+	resume chan struct{}
+}
+
+func (s *synchronizedResetChecks) CheckToken(accessToken string, expected RegTokenType) (model.RegToken, error) {
+	token, err := s.RegTokenService.CheckToken(accessToken, expected)
+	if s.checks.Add(1) <= 2 {
+		s.ready <- struct{}{}
+		<-s.resume
+	}
+	return token, err
+}
+
+func TestConcurrentResetWithDistinctLinksOnlySucceedsOnce(t *testing.T) {
+	u := newLoginTestService(t).(*userServiceImpl)
+	db, err := u.db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	user := model.User{ID: uuid.New(), Email: "reset@example.com", ProfileName: "ResetUser"}
+	if err := u.db.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	cache := cache.NewMemoryCache[model.RegToken](16)
+	checks := &synchronizedResetChecks{
+		RegTokenService: NewRegTokenService(cache, &SmtpConfig{Enabled: true}),
+		ready:           make(chan struct{}, 2), resume: make(chan struct{}),
+	}
+	u.regTokenService = checks
+	release := sync.OnceFunc(func() { close(checks.resume) })
+	defer release()
+	results := make(chan error, 2)
+	for range 2 {
+		token := model.NewRegToken(user.Email)
+		token.Type = uint(ResetPasswordToken)
+		if err := cache.Set(token.AccessToken, token, regTokenTTL); err != nil {
+			t.Fatal(err)
+		}
+		go func() { results <- u.ResetPassword(user.Email, "new-password", token.AccessToken) }()
+	}
+	deadline := time.After(5 * time.Second)
+	for range 2 {
+		select {
+		case <-checks.ready:
+		case <-deadline:
+			t.Fatal("both resets did not reach token validation")
+		}
+	}
+	release()
+	successes := 0
+	for range 2 {
+		select {
+		case err := <-results:
+			if err == nil {
+				successes++
+			} else if err.Error() != util.MessageInvalidToken {
+				t.Fatalf("losing reset returned %v, want invalid token", err)
+			}
+		case <-deadline:
+			t.Fatal("reset did not finish")
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("%d password resets succeeded, want 1", successes)
+	}
+}
+
 // newLoginTestService builds an isolated user service for login rate-limit tests.
 func newLoginTestService(t *testing.T) UserService {
 	t.Helper()

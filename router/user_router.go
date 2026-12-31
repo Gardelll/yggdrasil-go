@@ -266,14 +266,17 @@ func (u *userRouterImpl) PlayerBlockList(c *gin.Context) {
 }
 
 func (u *userRouterImpl) ProfileKey(c *gin.Context) {
-	bearerToken := c.GetHeader("Authorization")
-	if len(bearerToken) < 8 {
+	authorization := strings.Fields(c.GetHeader("Authorization"))
+	if len(authorization) != 2 || !strings.EqualFold(authorization[0], "Bearer") {
+		c.Header("WWW-Authenticate", "Bearer")
 		c.AbortWithStatusJSON(http.StatusUnauthorized, util.NewForbiddenOperationError(util.MessageInvalidToken))
 		return
 	}
-	accessToken := bearerToken[7:]
-	response, err := u.userService.ProfileKey(accessToken)
+	response, err := u.userService.ProfileKey(authorization[1])
 	if err != nil {
+		if authErr, ok := err.(util.YggdrasilError); ok && authErr.Status == http.StatusUnauthorized {
+			c.Header("WWW-Authenticate", "Bearer")
+		}
 		util.HandleError(c, err)
 		return
 	}

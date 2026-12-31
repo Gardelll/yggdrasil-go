@@ -391,7 +391,7 @@ func TestSendTokenEmailStopsWhenTokenCannotBeStored(t *testing.T) {
 		EmailFrom:        "noreply@example.com",
 		RegisterTemplate: `TOKEN={{.AccessToken}}`,
 	})
-	if err := svc.SendTokenEmail(RegisterToken, "alice@example.com"); !errors.Is(err, writeFailure) {
+	if err := svc.SendTokenEmail(RegisterToken, "alice@example.com", 0); !errors.Is(err, writeFailure) {
 		t.Errorf("send returned %v, want the cache write error", err)
 	}
 	mu.Lock()
@@ -433,7 +433,7 @@ func TestSendTokenEmailWorksAgainstNoAuthSMTPServer(t *testing.T) {
 		ResetPasswordTemplate: `RESET={{.AccessToken}}`,
 	})
 
-	if err := svc.SendTokenEmail(RegisterToken, "alice@example.com"); err != nil {
+	if err := svc.SendTokenEmail(RegisterToken, "alice@example.com", 0); err != nil {
 		t.Fatalf("expected SendTokenEmail to succeed against a no-AUTH SMTP server, got %v", err)
 	}
 
@@ -480,7 +480,7 @@ func TestSendTokenEmailRendersServerNameAndSkinRootUrl(t *testing.T) {
 		ResetPasswordTemplate: `RESET={{.AccessToken}}`,
 	})
 
-	if err := svc.SendTokenEmail(RegisterToken, "alice@example.com"); err != nil {
+	if err := svc.SendTokenEmail(RegisterToken, "alice@example.com", 0); err != nil {
 		t.Fatalf("SendTokenEmail returned error: %v", err)
 	}
 
@@ -534,7 +534,7 @@ func TestSendTokenEmailRendersBundledRegisterTemplate(t *testing.T) {
 		ResetPasswordTemplate: `unused`,
 	})
 
-	if err := svc.SendTokenEmail(RegisterToken, "alice@example.com"); err != nil {
+	if err := svc.SendTokenEmail(RegisterToken, "alice@example.com", 0); err != nil {
 		t.Fatalf("SendTokenEmail with bundled template returned error: %v", err)
 	}
 
@@ -687,7 +687,7 @@ func TestSendTokenEmailThroughHTTPProxy(t *testing.T) {
 		ResetPasswordTemplate: `RESET={{.AccessToken}}`,
 	})
 
-	if err := svc.SendTokenEmail(RegisterToken, "alice@example.com"); err != nil {
+	if err := svc.SendTokenEmail(RegisterToken, "alice@example.com", 0); err != nil {
 		t.Fatalf("SendTokenEmail through proxy failed: %v", err)
 	}
 
@@ -738,7 +738,7 @@ func TestSendTokenEmailReportsBrokenProxy(t *testing.T) {
 		ResetPasswordTemplate: `RESET={{.AccessToken}}`,
 	})
 
-	if err := svc.SendTokenEmail(RegisterToken, "alice@example.com"); err == nil {
+	if err := svc.SendTokenEmail(RegisterToken, "alice@example.com", 0); err == nil {
 		t.Fatal("expected an error when the proxy is unreachable, got nil")
 	}
 
@@ -787,7 +787,7 @@ func TestSendTokenEmailTimesOutWaitingForProxiedGreeting(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	result := make(chan error, 1)
-	go func() { result <- svc.sendTokenEmail(ctx, RegisterToken, "alice@example.com") }()
+	go func() { result <- svc.sendTokenEmail(ctx, RegisterToken, "alice@example.com", 0) }()
 
 	select {
 	case err := <-result:

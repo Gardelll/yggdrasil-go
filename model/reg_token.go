@@ -34,6 +34,8 @@ type RegToken struct {
 	// 由 VerifyToken(expected) 校验，防止 register 与 reset 令牌互换使用。
 	// 0 = RegisterToken（兼容旧缓存里没有该字段的旧令牌）。
 	Type uint `json:"type"`
+	// PasswordResetVersion binds reset links to the account's password at issuance.
+	PasswordResetVersion uint64 `json:"password_reset_version,omitempty"`
 }
 
 func NewRegToken(email string) (this RegToken) {

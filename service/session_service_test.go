@@ -73,6 +73,42 @@ func TestJoinServerReportsCacheWriteFailure(t *testing.T) {
 	}
 }
 
+func TestJoinServerRejectsUnknownTokenWithoutUpstream(t *testing.T) {
+	svc, _, token := newJoinTestServices(t, cache.NewMemoryCache[*model.AuthenticationSession](16))
+	err := svc.JoinServer(context.Background(), "unknown-token", "test-server", util.UnsignedString(token.SelectedProfile.Id), "")
+	var apiErr util.YggdrasilError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusForbidden {
+		t.Fatalf("JoinServer returned %v, want invalid token", err)
+	}
+}
+
+type joinUpstreamStub struct {
+	IUpstreamService
+	verify func(context.Context, string, string, string) error
+}
+
+func (s joinUpstreamStub) VerifySession(ctx context.Context, accessToken, profileID, serverID string) error {
+	return s.verify(ctx, accessToken, profileID, serverID)
+}
+
+func TestJoinServerStillDelegatesUnknownTokenToConfiguredUpstream(t *testing.T) {
+	ctx := context.Background()
+	const token, profileID, serverID = "upstream-token", "upstream-profile", "test-server"
+	upstreamError := errors.New("upstream rejected the join")
+	called := false
+	upstream := joinUpstreamStub{verify: func(gotCtx context.Context, gotToken, gotProfile, gotServer string) error {
+		called = true
+		if gotCtx != ctx || gotToken != token || gotProfile != profileID || gotServer != serverID {
+			t.Error("join parameters changed before calling the upstream")
+		}
+		return upstreamError
+	}}
+	svc := NewSessionService(cache.NewMemoryCache[*model.AuthenticationSession](16), NewTokenService(cache.NewMemoryIndexedCache[*model.Token](16)), upstream)
+	if err := svc.JoinServer(ctx, token, serverID, profileID, ""); !called || !errors.Is(err, upstreamError) {
+		t.Fatalf("JoinServer returned %v, want the upstream result", err)
+	}
+}
+
 type failingJoinCacheRemoval struct {
 	cache.Cache[*model.AuthenticationSession]
 }

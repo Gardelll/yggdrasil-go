@@ -203,6 +203,10 @@ SMTP 刻意不继承 `HTTP_PROXY` / `HTTPS_PROXY`：这两个变量是为 HTTP �
 
 使用了与 Mojang 不同的材质 hash 计算方法。
 
+#### 3. 玩家证书
+
+`/minecraftservices/player/certificates` 仅为持有有效本地访问令牌的玩家签发证书。上游账号应通过其认证服务获取证书。
+
 ## 贡献指南
 
 我们欢迎任何形式的贡献！在提交贡献之前，请注意：

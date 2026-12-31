@@ -37,8 +37,8 @@ import (
 const regTokenTTL = model.RegTokenTTL
 
 type RegTokenService interface {
-	SendTokenEmail(tokenType RegTokenType, email string) error
-	CheckToken(accessToken string, expected RegTokenType) (string, error)
+	SendTokenEmail(tokenType RegTokenType, email string, passwordResetVersion uint64) error
+	CheckToken(accessToken string, expected RegTokenType) (model.RegToken, error)
 	// VerifyToken 校验访问令牌是否存在、未过期，且其用途（type）与调用方
 	// 期望的 expected 一致；一致才会从缓存中移除并返回令牌绑定的邮箱。
 	// expected 用于阻止 register/reset 令牌被混用。
@@ -146,11 +146,11 @@ func NewRegTokenService(tokenCache cache.Cache[model.RegToken], smtpCfg *SmtpCon
 	return &impl
 }
 
-func (r *regTokenServiceImpl) SendTokenEmail(tokenType RegTokenType, email string) error {
-	return r.sendTokenEmail(context.Background(), tokenType, email)
+func (r *regTokenServiceImpl) SendTokenEmail(tokenType RegTokenType, email string, passwordResetVersion uint64) error {
+	return r.sendTokenEmail(context.Background(), tokenType, email, passwordResetVersion)
 }
 
-func (r *regTokenServiceImpl) sendTokenEmail(ctx context.Context, tokenType RegTokenType, email string) error {
+func (r *regTokenServiceImpl) sendTokenEmail(ctx context.Context, tokenType RegTokenType, email string, passwordResetVersion uint64) error {
 	// If SMTP is not enabled, return immediately without sending email
 	if !r.smtpEnabled {
 		return nil
@@ -158,6 +158,9 @@ func (r *regTokenServiceImpl) sendTokenEmail(ctx context.Context, tokenType RegT
 
 	token := model.NewRegToken(email)
 	token.Type = uint(tokenType)
+	if tokenType == ResetPasswordToken {
+		token.PasswordResetVersion = passwordResetVersion
+	}
 
 	data := emailTemplateData{
 		AccessToken: token.AccessToken,
@@ -269,27 +272,27 @@ func (r *regTokenServiceImpl) sendTokenEmail(ctx context.Context, tokenType RegT
 	return nil
 }
 
-func (r *regTokenServiceImpl) CheckToken(accessToken string, expected RegTokenType) (string, error) {
+func (r *regTokenServiceImpl) CheckToken(accessToken string, expected RegTokenType) (model.RegToken, error) {
 	regToken, ok := r.tokenCache.Get(accessToken)
 	if !ok {
-		return "", util.NewIllegalArgumentError(util.MessageInvalidToken)
+		return model.RegToken{}, util.NewIllegalArgumentError(util.MessageInvalidToken)
 	}
 
 	if !regToken.IsValid() {
-		return "", util.NewIllegalArgumentError("wrong access token or email")
+		return model.RegToken{}, util.NewIllegalArgumentError("wrong access token or email")
 	}
 
 	// 校验令牌用途与调用方期望一致；不匹配时拒绝且**不**消费令牌，
 	// 这样攻击者无法用一个误投递的 register token 把合法用户的 reset
 	// 流程也一并废掉。
 	if RegTokenType(regToken.Type) != expected {
-		return "", util.NewIllegalArgumentError(util.MessageInvalidToken)
+		return model.RegToken{}, util.NewIllegalArgumentError(util.MessageInvalidToken)
 	}
-	return regToken.Email, nil
+	return regToken, nil
 }
 
 func (r *regTokenServiceImpl) VerifyToken(accessToken string, expected RegTokenType) (string, error) {
-	email, err := r.CheckToken(accessToken, expected)
+	token, err := r.CheckToken(accessToken, expected)
 	if err != nil {
 		return "", err
 	}
@@ -297,7 +300,7 @@ func (r *regTokenServiceImpl) VerifyToken(accessToken string, expected RegTokenT
 	if !r.tokenCache.Remove(accessToken) {
 		return "", util.NewIllegalArgumentError(util.MessageInvalidToken)
 	}
-	return email, nil
+	return token.Email, nil
 }
 
 func (r *regTokenServiceImpl) IsSmtpEnabled() bool {

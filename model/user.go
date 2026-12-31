@@ -26,16 +26,17 @@ import (
 )
 
 type User struct {
-	ID                 uuid.UUID `gorm:"column:id;type:string;size:36;primaryKey"`
-	CreatedAt          time.Time
-	UpdatedAt          time.Time
-	Email              string   `gorm:"size:64;uniqueIndex:email_idx"`
-	Password           string   `gorm:"size:255"`
-	EmailVerified      bool     `gorm:"default:false"`
-	ProfileName        string   `gorm:"size:64;uniqueIndex:profile_name_idx"`
-	ProfileModelType   string   `gorm:"size:8;default:STEVE"`
-	SerializedTextures string   `gorm:"type:TEXT NULL"`
-	profile            *Profile `gorm:"-"`
+	ID                   uuid.UUID `gorm:"column:id;type:string;size:36;primaryKey"`
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
+	Email                string   `gorm:"size:64;uniqueIndex:email_idx"`
+	Password             string   `gorm:"size:255"`
+	EmailVerified        bool     `gorm:"default:false"`
+	PasswordResetVersion uint64   `gorm:"not null;default:0"`
+	ProfileName          string   `gorm:"size:64;uniqueIndex:profile_name_idx"`
+	ProfileModelType     string   `gorm:"size:8;default:STEVE"`
+	SerializedTextures   string   `gorm:"type:TEXT NULL"`
+	profile              *Profile `gorm:"-"`
 }
 
 func (u *User) Profile() (*Profile, error) {
