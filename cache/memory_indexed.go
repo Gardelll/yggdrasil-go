@@ -26,19 +26,27 @@ func NewMemoryIndexedCache[V any](capacity int) *MemoryIndexedCache[V] {
 func (m *MemoryIndexedCache[V]) Get(key string) (V, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	v, ok := m.cache.Get(key)
+	e, ok := m.getActiveEntry(key)
 	if !ok {
 		var zero V
 		return zero, false
+	}
+	return e.value, true
+}
+
+// getActiveEntry requires the cache lock because it can remove an expired entry.
+func (m *MemoryIndexedCache[V]) getActiveEntry(key string) (*indexedEntry[V], bool) {
+	v, ok := m.cache.Get(key)
+	if !ok {
+		return nil, false
 	}
 	e := v.(*indexedEntry[V])
 	if e.expired() {
 		m.cache.Remove(key)
 		m.removeFromIndex(e.indexKey, key)
-		var zero V
-		return zero, false
+		return nil, false
 	}
-	return e.value, true
+	return e, true
 }
 
 func (m *MemoryIndexedCache[V]) Set(key string, value V, ttl time.Duration) error {
@@ -71,6 +79,17 @@ func (m *MemoryIndexedCache[V]) SetWithIndex(key string, value V, ttl time.Durat
 		m.index[indexKey][key] = struct{}{}
 	}
 	return nil
+}
+
+func (m *MemoryIndexedCache[V]) Replace(key string, value V) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.getActiveEntry(key)
+	if !ok {
+		return false, nil
+	}
+	e.value = value
+	return true, nil
 }
 
 func (m *MemoryIndexedCache[V]) Remove(key string) bool {

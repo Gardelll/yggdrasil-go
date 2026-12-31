@@ -190,12 +190,11 @@ func (u *userServiceImpl) Login(username string, password string, clientToken *s
 			} else {
 				useClientToken = *clientToken
 			}
-			token := u.tokenService.AcquireToken(&user, &useClientToken, nil)
-			profile, err := user.Profile()
+			token, err := u.acquireSessionToken(&user, &useClientToken)
 			if err != nil {
-				panic(err)
+				return nil, err
 			}
-			simpleResponse := profile.ToSimpleResponse()
+			simpleResponse := token.SelectedProfile.ToSimpleResponse()
 			var response = LoginResponse{
 				AccessToken:       token.AccessToken,
 				ClientToken:       token.ClientToken,
@@ -211,6 +210,19 @@ func (u *userServiceImpl) Login(username string, password string, clientToken *s
 	}
 
 	return nil, util.NewForbiddenOperationError(util.MessageInvalidCredentials)
+}
+
+func (u *userServiceImpl) acquireSessionToken(user *model.User, clientToken *string) (*model.Token, error) {
+	token, err := u.tokenService.AcquireToken(user, clientToken, nil)
+	if err != nil {
+		log.Printf("Failed to issue session token: %v", err)
+		return nil, util.YggdrasilError{
+			Status:       http.StatusServiceUnavailable,
+			ErrorCode:    "ServiceUnavailable",
+			ErrorMessage: "Unable to issue a session. Try again.",
+		}
+	}
+	return token, nil
 }
 
 func (u *userServiceImpl) ChangeProfile(ctx context.Context, accessToken string, clientToken *string, changeTo string) error {
@@ -269,7 +281,10 @@ func (u *userServiceImpl) Refresh(accessToken string, clientToken *string, reque
 		if err := u.db.First(&user, token.SelectedProfile.Id).Error; err != nil {
 			return nil, util.NewIllegalArgumentError(util.MessageProfileNotFound)
 		}
-		newToken := u.tokenService.AcquireToken(&user, clientToken, nil)
+		newToken, err := u.acquireSessionToken(&user, clientToken)
+		if err != nil {
+			return nil, err
+		}
 		u.tokenService.RemoveAccessToken(accessToken)
 		simpleResponse := newToken.SelectedProfile.ToSimpleResponse()
 		var response = LoginResponse{
@@ -506,6 +521,12 @@ func (u *userServiceImpl) ResetPassword(email string, password string, accessTok
 	if err != nil {
 		return util.NewIllegalArgumentError("user not found")
 	}
+	if len(password) < 6 {
+		return util.NewIllegalArgumentError("bad format(password longer than 5)")
+	}
+	if len(password) > 72 { // bcrypt's maximum input length is in bytes.
+		return util.NewIllegalArgumentError("bad format(password too long)")
+	}
 	tokenEmail, err := u.regTokenService.VerifyToken(accessToken, ResetPasswordToken)
 	if err != nil {
 		return err
@@ -514,12 +535,9 @@ func (u *userServiceImpl) ResetPassword(email string, password string, accessTok
 		return util.NewIllegalArgumentError("email invalid")
 	}
 
-	if len(password) < 6 {
-		return util.NewIllegalArgumentError("bad format(password longer than 5)")
-	}
 	hashedPass, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
-		return util.NewIllegalArgumentError("bad format(password too long)")
+		return err
 	}
 	user.Password = string(hashedPass)
 	user.EmailVerified = true

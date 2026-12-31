@@ -15,6 +15,8 @@ type Cache[V any] interface {
 type IndexedCache[V any] interface {
 	Cache[V]
 	SetWithIndex(key string, value V, ttl time.Duration, indexKey string) error
+	// Replace updates an existing live entry and preserves its expiry and index.
+	Replace(key string, value V) (bool, error)
 	RemoveByIndex(indexKey string) ([]string, error)
 	GetByIndex(indexKey string) []string
 }
@@ -45,6 +47,7 @@ type RawCache interface {
 type RawIndexedCache interface {
 	RawCache
 	SetRawWithIndex(key string, data []byte, ttl time.Duration, indexKey string) error
+	ReplaceRaw(key string, data []byte) (bool, error)
 	RemoveByIndex(indexKey string) ([]string, error)
 	GetByIndex(indexKey string) []string
 }

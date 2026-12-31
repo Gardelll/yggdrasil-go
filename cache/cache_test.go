@@ -2,6 +2,7 @@ package cache
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -23,6 +24,46 @@ func TestMemoryIndexedCache(t *testing.T) {
 func TestMemoryIndexedCacheRemoveClearsIndex(t *testing.T) {
 	c := NewMemoryIndexedCache[string](100)
 	testIndexedCacheRemoveClearsIndex(t, c, "memory_indexed")
+}
+
+func TestMemoryIndexedCacheReplace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		testIndexedCacheReplace(t, NewMemoryIndexedCache[string](16), time.Sleep)
+	})
+}
+
+func testIndexedCacheReplace(t *testing.T, c IndexedCache[string], advance func(time.Duration)) {
+	t.Helper()
+	const key, index = "replace-me", "profile"
+	if err := c.SetWithIndex(key, "old value", 5*time.Second, index); err != nil {
+		t.Fatal(err)
+	}
+	advance(2 * time.Second)
+	if replaced, err := c.Replace(key, "new value"); err != nil || !replaced {
+		t.Fatalf("Replace returned (%t, %v), want success", replaced, err)
+	}
+	if value, ok := c.Get(key); !ok || value != "new value" {
+		t.Fatalf("Get returned (%q, %t), want the new value", value, ok)
+	}
+	if members := c.GetByIndex(index); len(members) != 1 || members[0] != key {
+		t.Fatalf("replacing the value changed its index: %v", members)
+	}
+	advance(4 * time.Second)
+	if replaced, err := c.Replace(key, "expired"); err != nil || replaced {
+		t.Fatalf("Replace after original expiry returned (%t, %v), want a miss", replaced, err)
+	}
+	if err := c.SetWithIndex(key, "reissued", 0, index); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.RemoveByIndex(index); err != nil {
+		t.Fatal(err)
+	}
+	if replaced, err := c.Replace(key, "revoked"); err != nil || replaced {
+		t.Fatalf("Replace after revocation returned (%t, %v), want a miss", replaced, err)
+	}
+	if _, ok := c.Get(key); ok {
+		t.Fatal("Replace recreated a revoked key")
+	}
 }
 
 func TestNewCacheDefault(t *testing.T) {

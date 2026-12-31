@@ -76,6 +76,14 @@ func TestRedisIndexedCache(t *testing.T) {
 	testIndexedCacheBasic(t, c, "redis_indexed")
 }
 
+func TestRedisIndexedCacheReplace(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	c := &typedIndexedCache[string]{raw: newRedisRawIndexedCache(client, "replace_test:")}
+	testIndexedCacheReplace(t, c, mr.FastForward)
+}
+
 // TestRedisIndexedCacheRemoveClearsIndex is the regression test for the bug
 // where redisRawIndexedCache.Remove only DEL'd the data key and left a stale
 // member in the index set, causing GetByIndex to return ghost keys.

@@ -65,6 +65,14 @@ func (c *typedIndexedCache[V]) SetWithIndex(key string, value V, ttl time.Durati
 	return c.raw.SetRawWithIndex(key, data, ttl, indexKey)
 }
 
+func (c *typedIndexedCache[V]) Replace(key string, value V) (bool, error) {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return false, err
+	}
+	return c.raw.ReplaceRaw(key, data)
+}
+
 func (c *typedIndexedCache[V]) Remove(key string) bool {
 	return c.raw.Remove(key)
 }

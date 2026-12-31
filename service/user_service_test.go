@@ -302,87 +302,42 @@ func TestResetPasswordWithoutSMTP(t *testing.T) {
 	}
 }
 
-// TestResetPasswordTooLongPassword tests that ResetPassword properly handles
-// passwords longer than 72 bytes (bcrypt's maximum). Before the fix, the
-// bcrypt error was discarded and an empty hash was written to the DB,
-// effectively locking the user out of their account.
-func TestResetPasswordTooLongPassword(t *testing.T) {
-	// Setup in-memory database
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("Failed to connect to database: %v", err)
+func TestResetPasswordKeepsTokenWhenPasswordIsInvalid(t *testing.T) {
+	u := newLoginTestService(t).(*userServiceImpl)
+	const email, originalHash = "reset@example.com", "original-password-hash"
+	user := model.User{ID: uuid.New(), Email: email, Password: originalHash, ProfileName: "ResetUser"}
+	if err := u.db.Create(&user).Error; err != nil {
+		t.Fatal(err)
 	}
-
-	// Migrate schema
-	err = db.AutoMigrate(&model.User{})
-	if err != nil {
-		t.Fatalf("Failed to migrate database: %v", err)
-	}
-
-	// Create services with SMTP enabled so ResetPassword is allowed
-	smtpConfig := &SmtpConfig{
-		Enabled:               true,
-		SmtpServer:            "localhost",
-		SmtpPort:              25,
-		EmailFrom:             "test@example.com",
-		TitlePrefix:           "[Test]",
-		RegisterTemplate:      "Test template {{.AccessToken}}",
-		ResetPasswordTemplate: "Reset template {{.AccessToken}}",
-	}
-	regTokenCache := cache.NewCache[model.RegToken](nil, "reg_token", 10000000)
-	regTokenService := NewRegTokenService(regTokenCache, smtpConfig)
-	tokenCache := cache.NewIndexedCache[*model.Token](nil, "token", 10000000)
-	tokenService := NewTokenService(tokenCache)
-	profileKeyCache := cache.NewCache[*dto.ProfileKeyPair](nil, "profile_key", 10000)
-	userService := NewUserService(tokenService, regTokenService, db, profileKeyCache, nil, false)
-
-	// Create a verified test user with a known (non-empty) password
-	originalHash := "originalhashedpassword"
-	email := "test4@example.com"
-	user := model.User{
-		ID:            uuid.New(),
-		Email:         email,
-		Password:      originalHash,
-		EmailVerified: true,
-		ProfileName:   "YggTestUser004",
-	}
-	err = db.Create(&user).Error
-	if err != nil {
-		t.Fatalf("Failed to create user: %v", err)
-	}
-
-	// Inject a valid reg token directly into the cache, mimicking a successful
-	// "send reset email" flow without actually contacting SMTP.
+	resetCache := cache.NewMemoryCache[model.RegToken](16)
+	u.regTokenService = NewRegTokenService(resetCache, &SmtpConfig{Enabled: true})
 	token := model.NewRegToken(email)
-	if err := regTokenCache.Set(token.AccessToken, token, 0); err != nil {
-		t.Fatalf("Failed to set reg token cache: %v", err)
+	token.Type = uint(ResetPasswordToken)
+	if err := resetCache.Set(token.AccessToken, token, regTokenTTL); err != nil {
+		t.Fatal(err)
 	}
 
-	// Build a password longer than bcrypt's 72-byte limit
-	longPassword := ""
-	for i := 0; i < 80; i++ {
-		longPassword += "a"
+	for _, tc := range []struct{ password, message string }{
+		{"short", "bad format(password longer than 5)"},
+		{strings.Repeat("é", 37), "bad format(password too long)"},
+	} {
+		if err := u.ResetPassword(email, tc.password, token.AccessToken); err == nil || err.Error() != tc.message {
+			t.Fatalf("reset returned %v, want %q", err, tc.message)
+		}
+		var reloaded model.User
+		if err := u.db.First(&reloaded, "id = ?", user.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if reloaded.Password != originalHash {
+			t.Fatal("invalid password changed the account's password hash")
+		}
 	}
-	if len(longPassword) <= 72 {
-		t.Fatalf("test setup: long password is only %d bytes", len(longPassword))
+	newPassword := strings.Repeat("é", 36)
+	if err := u.ResetPassword(email, newPassword, token.AccessToken); err != nil {
+		t.Fatalf("retry with the same token and a 72-byte password: %v", err)
 	}
-
-	// Call ResetPassword - it should return an error and NOT clobber the password
-	err = userService.ResetPassword(email, longPassword, token.AccessToken)
-	if err == nil {
-		t.Error("Expected error from ResetPassword with password longer than 72 bytes, but got nil")
-	}
-
-	// Reload the user and ensure the password was not wiped to an empty string
-	var reloaded model.User
-	if dbErr := db.Where("email = ?", email).First(&reloaded).Error; dbErr != nil {
-		t.Fatalf("Failed to reload user: %v", dbErr)
-	}
-	if reloaded.Password == "" {
-		t.Errorf("Bug reproduced: user.Password was overwritten with empty string; account is now unrecoverable")
-	}
-	if reloaded.Password != originalHash {
-		t.Errorf("Expected user password to remain %q, but got %q", originalHash, reloaded.Password)
+	if _, err := u.Login(email, newPassword, nil, false, "192.0.2.11"); err != nil {
+		t.Fatalf("login with the new password: %v", err)
 	}
 }
 
@@ -423,6 +378,62 @@ func TestSignoutReportsSessionRevocationFailure(t *testing.T) {
 	var yggErr util.YggdrasilError
 	if err := u.Signout(email, password, ip); !errors.As(err, &yggErr) || yggErr.Status != http.StatusServiceUnavailable {
 		t.Fatalf("Signout returned %v, want service unavailable", err)
+	}
+}
+
+type partiallyFailingSessionCache struct {
+	cache.IndexedCache[*model.Token]
+	attemptedKey string
+}
+
+func (c *partiallyFailingSessionCache) SetWithIndex(key string, value *model.Token, ttl time.Duration, indexKey string) error {
+	c.attemptedKey = key
+	if err := c.IndexedCache.SetWithIndex(key, value, ttl, indexKey); err != nil {
+		return err
+	}
+	return errors.New("synthetic error after writing a session")
+}
+
+func TestSessionWriteFailurePreservesExistingSession(t *testing.T) {
+	u := newLoginTestService(t).(*userServiceImpl)
+	const email, password, ip = "alice@example.com", "password", "192.0.2.10"
+	if _, err := u.Register(context.Background(), email, password, "Alice", ip); err != nil {
+		t.Fatal(err)
+	}
+	store := u.tokenService
+	old, err := u.Login(email, password, nil, false, ip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken := &partiallyFailingSessionCache{IndexedCache: store.(*tokenStore).tokenCache}
+	u.tokenService = NewTokenService(broken)
+
+	assertFailedIssuance := func(response *LoginResponse, err error) {
+		t.Helper()
+		var yggErr util.YggdrasilError
+		if response != nil || !errors.As(err, &yggErr) || yggErr.Status != http.StatusServiceUnavailable {
+			t.Fatalf("issue token returned (%+v, %v), want service unavailable with no session", response, err)
+		}
+		if _, ok := broken.Get(broken.attemptedKey); ok {
+			t.Error("failed issuance left a partially written session in the cache")
+		}
+	}
+	assertFailedIssuance(u.Login(email, password, nil, false, ip))
+	assertFailedIssuance(u.Refresh(old.AccessToken, &old.ClientToken, false, nil))
+	if err := u.Validate(old.AccessToken, &old.ClientToken); err != nil {
+		t.Fatalf("failed refresh revoked the previous session: %v", err)
+	}
+
+	u.tokenService = store
+	refreshed, err := u.Refresh(old.AccessToken, &old.ClientToken, false, nil)
+	if err != nil {
+		t.Fatalf("refresh retry failed: %v", err)
+	}
+	if err := u.Validate(refreshed.AccessToken, &refreshed.ClientToken); err != nil {
+		t.Fatalf("replacement session is invalid: %v", err)
+	}
+	if err := u.Validate(old.AccessToken, &old.ClientToken); err == nil {
+		t.Fatal("successful refresh did not revoke the previous session")
 	}
 }
 

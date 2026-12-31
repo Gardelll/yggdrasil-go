@@ -100,6 +100,20 @@ func (c *jsonRoundTripTokenCache) SetWithIndex(key string, value *model.Token, t
 	return nil
 }
 
+func (c *jsonRoundTripTokenCache) Replace(key string, value *model.Token) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.data[key]; !ok {
+		return false, nil
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return false, err
+	}
+	c.data[key] = raw
+	return true, nil
+}
+
 func (c *jsonRoundTripTokenCache) Remove(key string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -485,7 +499,10 @@ func setupTextureServiceForSSRF(t *testing.T) (TextureService, *model.Token, uui
 	tokenCache := cache.NewIndexedCache[*model.Token](nil, "token", 10000000)
 	tokenService := NewTokenService(tokenCache)
 	textureService := NewTextureService(tokenService, db)
-	token := tokenService.AcquireToken(&user, nil, &profile)
+	token, err := tokenService.AcquireToken(&user, nil, &profile)
+	if err != nil {
+		t.Fatal(err)
+	}
 	return textureService, token, userId
 }
 
@@ -555,7 +572,7 @@ func TestSetTexture_AllowsLegitimateURL(t *testing.T) {
 // setupTextureServiceWithRedisLikeCache mirrors setupTextureServiceForSSRF but
 // wires a JSON-serializing token cache to mimic the Redis adapter. Under this
 // cache, in-place mutations to *model.Token returned from Get are NOT
-// observable on subsequent Gets -- only an explicit SetWithIndex (i.e. going
+// observable on subsequent Gets -- only an explicit replacement (i.e. going
 // through TokenService.UpdateProfile) persists changes.
 func setupTextureServiceWithRedisLikeCache(t *testing.T) (TextureService, TokenService, *model.Token, model.User) {
 	t.Helper()
@@ -583,7 +600,10 @@ func setupTextureServiceWithRedisLikeCache(t *testing.T) (TextureService, TokenS
 
 	tokenService := NewTokenService(newJSONRoundTripTokenCache())
 	textureService := NewTextureService(tokenService, db)
-	token := tokenService.AcquireToken(&user, nil, &profile)
+	token, err := tokenService.AcquireToken(&user, nil, &profile)
+	if err != nil {
+		t.Fatal(err)
+	}
 	return textureService, tokenService, token, user
 }
 

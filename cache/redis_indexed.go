@@ -83,6 +83,10 @@ func (r *redisRawIndexedCache) SetRawWithIndex(key string, data []byte, ttl time
 	return err
 }
 
+func (r *redisRawIndexedCache) ReplaceRaw(key string, data []byte) (bool, error) {
+	return r.client.SetXX(context.Background(), r.key(key), data, redis.KeepTTL).Result()
+}
+
 func (r *redisRawIndexedCache) Remove(key string) bool {
 	ctx := context.Background()
 	// Look up the indexKey associated with this cache key so we can SREM it
