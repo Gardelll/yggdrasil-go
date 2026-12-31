@@ -85,12 +85,12 @@ func (m *MemoryIndexedCache[V]) Remove(key string) bool {
 	return m.cache.Remove(key)
 }
 
-func (m *MemoryIndexedCache[V]) RemoveByIndex(indexKey string) []string {
+func (m *MemoryIndexedCache[V]) RemoveByIndex(indexKey string) ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	keys, ok := m.index[indexKey]
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	removed := make([]string, 0, len(keys))
 	for k := range keys {
@@ -98,7 +98,7 @@ func (m *MemoryIndexedCache[V]) RemoveByIndex(indexKey string) []string {
 		removed = append(removed, k)
 	}
 	delete(m.index, indexKey)
-	return removed
+	return removed, nil
 }
 
 func (m *MemoryIndexedCache[V]) GetByIndex(indexKey string) []string {

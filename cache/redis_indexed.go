@@ -4,6 +4,7 @@ package cache
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -100,24 +101,37 @@ func (r *redisRawIndexedCache) Remove(key string) bool {
 	return delCmd.Val() > 0
 }
 
-func (r *redisRawIndexedCache) RemoveByIndex(indexKey string) []string {
+func (r *redisRawIndexedCache) RemoveByIndex(indexKey string) ([]string, error) {
 	ctx := context.Background()
-	members, err := r.client.SMembers(ctx, r.idxKey(indexKey)).Result()
-	if err != nil || len(members) == 0 {
-		return nil
+	index := r.idxKey(indexKey)
+	members, err := r.client.SMembers(ctx, index).Result()
+	if err != nil {
+		return nil, fmt.Errorf("read cache index: %w", err)
 	}
-	keys := make([]string, len(members))
-	metaKeys := make([]string, len(members))
-	for i, m := range members {
-		keys[i] = r.key(m)
-		metaKeys[i] = r.metaKey(m)
+	if len(members) == 0 {
+		return nil, nil
 	}
+
+	// Pipeline single-key deletes so Redis Cluster can route each key separately.
+	// Preserve the index until deletion succeeds so a failed operation can be retried.
 	pipe := r.client.Pipeline()
-	pipe.Del(ctx, keys...)
-	pipe.Del(ctx, metaKeys...)
-	pipe.Del(ctx, r.idxKey(indexKey))
-	_, _ = pipe.Exec(ctx)
-	return members
+	for _, member := range members {
+		pipe.Del(ctx, r.key(member))
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, fmt.Errorf("delete indexed cache entries: %w", err)
+	}
+	for _, member := range members {
+		pipe.Del(ctx, r.metaKey(member))
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, fmt.Errorf("delete indexed cache metadata: %w", err)
+	}
+	// Leave members added after the snapshot in the index for future revocation.
+	if err := r.client.SRem(ctx, index, members).Err(); err != nil {
+		return nil, fmt.Errorf("remove cache index members: %w", err)
+	}
+	return members, nil
 }
 
 func (r *redisRawIndexedCache) GetByIndex(indexKey string) []string {

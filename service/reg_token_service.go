@@ -157,7 +157,6 @@ func (r *regTokenServiceImpl) sendTokenEmail(ctx context.Context, tokenType RegT
 
 	token := model.NewRegToken(email)
 	token.Type = uint(tokenType)
-	_ = r.tokenCache.Set(token.AccessToken, token, regTokenTTL)
 
 	data := emailTemplateData{
 		AccessToken: token.AccessToken,
@@ -260,6 +259,9 @@ func (r *regTokenServiceImpl) sendTokenEmail(ctx context.Context, tokenType RegT
 	if r.smtpSsl {
 		client.SetSSL(true)
 	}
+	if err := r.tokenCache.Set(token.AccessToken, token, regTokenTTL); err != nil {
+		return fmt.Errorf("failed to store email token: %w", err)
+	}
 	if err := client.DialAndSendWithContext(ctx, message); err != nil {
 		return fmt.Errorf("failed to send mail: %w", err)
 	}
@@ -283,7 +285,10 @@ func (r *regTokenServiceImpl) VerifyToken(accessToken string, expected RegTokenT
 		return "", util.NewIllegalArgumentError(util.MessageInvalidToken)
 	}
 
-	r.tokenCache.Remove(accessToken)
+	// The immutable token is consumed only by the caller whose deletion succeeds.
+	if !r.tokenCache.Remove(accessToken) {
+		return "", util.NewIllegalArgumentError(util.MessageInvalidToken)
+	}
 	return regToken.Email, nil
 }
 

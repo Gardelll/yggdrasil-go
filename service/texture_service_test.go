@@ -116,12 +116,12 @@ func (c *jsonRoundTripTokenCache) Remove(key string) bool {
 	return true
 }
 
-func (c *jsonRoundTripTokenCache) RemoveByIndex(indexKey string) []string {
+func (c *jsonRoundTripTokenCache) RemoveByIndex(indexKey string) ([]string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	set, ok := c.indexes[indexKey]
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	removed := make([]string, 0, len(set))
 	for k := range set {
@@ -130,7 +130,7 @@ func (c *jsonRoundTripTokenCache) RemoveByIndex(indexKey string) []string {
 		removed = append(removed, k)
 	}
 	delete(c.indexes, indexKey)
-	return removed
+	return removed, nil
 }
 
 func (c *jsonRoundTripTokenCache) GetByIndex(indexKey string) []string {

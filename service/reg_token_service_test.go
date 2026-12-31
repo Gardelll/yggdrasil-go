@@ -299,6 +299,106 @@ func TestVerifyTokenRejectsCrossTypeUse(t *testing.T) {
 	if _, err := svc.VerifyToken(token2.AccessToken, ResetPasswordToken); err == nil {
 		t.Fatal("expected register token to be rejected when verified as reset token, got nil error")
 	}
+	if _, err := svc.VerifyToken(token2.AccessToken, RegisterToken); err != nil {
+		t.Fatalf("rejection with the wrong type consumed the token: %v", err)
+	}
+}
+
+type synchronizedRegTokenReads struct {
+	cache.Cache[model.RegToken]
+	read         chan struct{}
+	continueRead chan struct{}
+}
+
+func (c synchronizedRegTokenReads) Get(key string) (model.RegToken, bool) {
+	token, ok := c.Cache.Get(key)
+	c.read <- struct{}{}
+	<-c.continueRead
+	return token, ok
+}
+
+func TestVerifyTokenCanOnlyBeConsumedOnce(t *testing.T) {
+	shared := synchronizedRegTokenReads{
+		Cache:        cache.NewMemoryCache[model.RegToken](16),
+		read:         make(chan struct{}, 2),
+		continueRead: make(chan struct{}),
+	}
+	token := model.NewRegToken("alice@example.com")
+	token.Type = uint(ResetPasswordToken)
+	if err := shared.Set(token.AccessToken, token, regTokenTTL); err != nil {
+		t.Fatal(err)
+	}
+	release := sync.OnceFunc(func() { close(shared.continueRead) })
+	defer release()
+	type verification struct {
+		email string
+		err   error
+	}
+	results := make(chan verification, 2)
+	for range 2 {
+		svc := NewRegTokenService(shared, &SmtpConfig{})
+		go func() {
+			email, err := svc.VerifyToken(token.AccessToken, ResetPasswordToken)
+			results <- verification{email, err}
+		}()
+	}
+	deadline := time.After(2 * time.Second)
+	for range 2 {
+		select {
+		case <-shared.read:
+		case <-deadline:
+			t.Fatal("both service instances did not reach the shared cache")
+		}
+	}
+	release()
+	var successes int
+	for range 2 {
+		result := <-results
+		if result.err == nil {
+			successes++
+			if result.email != token.Email {
+				t.Errorf("verified email = %q, want %q", result.email, token.Email)
+			}
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("successful verifications = %d, want one", successes)
+	}
+}
+
+type failingEmailTokenCache struct {
+	cache.Cache[model.RegToken]
+	err error
+}
+
+func (c failingEmailTokenCache) Set(string, model.RegToken, time.Duration) error {
+	return c.err
+}
+
+func TestSendTokenEmailStopsWhenTokenCannotBeStored(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		received []string
+	)
+	host, port, stop := startFakeSMTPServer(t, &received, &mu)
+	defer stop()
+	writeFailure := errors.New("synthetic cache write failure")
+	tokenCache := failingEmailTokenCache{Cache: cache.NewMemoryCache[model.RegToken](16), err: writeFailure}
+	svc := NewRegTokenService(tokenCache, &SmtpConfig{
+		Enabled:          true,
+		SmtpServer:       host,
+		SmtpPort:         port,
+		EmailFrom:        "noreply@example.com",
+		RegisterTemplate: `TOKEN={{.AccessToken}}`,
+	})
+	if err := svc.SendTokenEmail(RegisterToken, "alice@example.com"); !errors.Is(err, writeFailure) {
+		t.Errorf("send returned %v, want the cache write error", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != 0 {
+		t.Errorf("SMTP received %d messages after cache write failure", len(received))
+	}
 }
 
 // TestSendTokenEmailWorksAgainstNoAuthSMTPServer 覆盖一个真实世界的常见配置：

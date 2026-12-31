@@ -99,7 +99,10 @@ func testIndexedCacheBasic(t *testing.T, c IndexedCache[string], label string) {
 	}
 
 	// RemoveByIndex
-	removed := c.RemoveByIndex("group1")
+	removed, err := c.RemoveByIndex("group1")
+	if err != nil {
+		t.Fatalf("[%s] RemoveByIndex failed: %v", label, err)
+	}
 	if len(removed) != 2 {
 		t.Errorf("[%s] expected 2 removed, got %d", label, len(removed))
 	}

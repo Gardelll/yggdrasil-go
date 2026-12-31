@@ -6,6 +6,7 @@ import "time"
 type Cache[V any] interface {
 	Get(key string) (V, bool)
 	Set(key string, value V, ttl time.Duration) error
+	// Remove reports whether this call deleted the key.
 	Remove(key string) bool
 }
 
@@ -14,7 +15,7 @@ type Cache[V any] interface {
 type IndexedCache[V any] interface {
 	Cache[V]
 	SetWithIndex(key string, value V, ttl time.Duration, indexKey string) error
-	RemoveByIndex(indexKey string) []string
+	RemoveByIndex(indexKey string) ([]string, error)
 	GetByIndex(indexKey string) []string
 }
 
@@ -44,6 +45,6 @@ type RawCache interface {
 type RawIndexedCache interface {
 	RawCache
 	SetRawWithIndex(key string, data []byte, ttl time.Duration, indexKey string) error
-	RemoveByIndex(indexKey string) []string
+	RemoveByIndex(indexKey string) ([]string, error)
 	GetByIndex(indexKey string) []string
 }

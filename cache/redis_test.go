@@ -4,10 +4,15 @@ package cache
 
 import (
 	"os"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/alicebob/miniredis/v2/server"
+	"github.com/redis/go-redis/v9"
 )
 
 // miniRedis is the in-process Redis server shared by all redis-backed tests.
@@ -81,6 +86,91 @@ func TestRedisIndexedCacheRemoveClearsIndex(t *testing.T) {
 		c.RemoveByIndex("profile1")
 	}()
 	testIndexedCacheRemoveClearsIndex(t, c, "redis_indexed")
+}
+
+func TestRedisRemoveByIndexUsesClusterSafeDeletes(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	c := newRedisRawIndexedCache(client, "cluster_test:")
+	for _, key := range []string{"first", "second"} {
+		if err := c.SetRawWithIndex(key, []byte(key), time.Minute, "profile"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var addOnce sync.Once
+	mr.Server().SetPreHook(func(peer *server.Peer, cmd string, args ...string) bool {
+		if !strings.EqualFold(cmd, "del") {
+			return false
+		}
+		if len(args) > 1 {
+			peer.WriteError("CROSSSLOT Keys in request don't hash to the same slot")
+			return true
+		}
+		// Model a session being added after SMEMBERS returned its snapshot.
+		addOnce.Do(func() {
+			if err := mr.Set(c.key("new"), "new"); err != nil {
+				t.Error(err)
+			}
+			if err := mr.Set(c.metaKey("new"), "profile"); err != nil {
+				t.Error(err)
+			}
+			if _, err := mr.SAdd(c.idxKey("profile"), "new"); err != nil {
+				t.Error(err)
+			}
+		})
+		return false
+	})
+
+	removed, err := c.RemoveByIndex("profile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(removed)
+	if !slices.Equal(removed, []string{"first", "second"}) {
+		t.Fatalf("removed = %v, want both indexed keys", removed)
+	}
+	for _, member := range removed {
+		if mr.Exists(c.key(member)) || mr.Exists(c.metaKey(member)) {
+			t.Errorf("data or metadata for %q survived revocation", member)
+		}
+	}
+	if members := c.GetByIndex("profile"); !slices.Equal(members, []string{"new"}) || !mr.Exists(c.key("new")) {
+		t.Errorf("concurrent session was removed or lost its index, members = %v", members)
+	}
+}
+
+func TestRedisRemoveByIndexCanRetryAfterDeleteFailure(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	c := newRedisRawIndexedCache(client, "retry_test:")
+	for _, key := range []string{"first", "second"} {
+		if err := c.SetRawWithIndex(key, []byte(key), time.Minute, "profile"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mr.Server().SetPreHook(func(peer *server.Peer, cmd string, args ...string) bool {
+		if strings.EqualFold(cmd, "del") && slices.Contains(args, c.key("second")) {
+			peer.WriteError("ERR synthetic delete failure")
+			return true
+		}
+		return false
+	})
+	if _, err := c.RemoveByIndex("profile"); err == nil {
+		t.Fatal("expected failed revocation to return an error")
+	}
+	if !mr.Exists(c.key("second")) || !mr.Exists(c.metaKey("second")) || !slices.Contains(c.GetByIndex("profile"), "second") {
+		t.Fatal("an undeleted entry lost its index or metadata, which prevents retrying")
+	}
+
+	mr.Server().SetPreHook(nil)
+	if _, err := c.RemoveByIndex("profile"); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if mr.Exists(c.key("second")) || mr.Exists(c.metaKey("second")) || mr.Exists(c.idxKey("profile")) {
+		t.Fatal("retry left the token or its index behind")
+	}
 }
 
 type testStruct struct {

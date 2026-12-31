@@ -69,7 +69,7 @@ func (c *typedIndexedCache[V]) Remove(key string) bool {
 	return c.raw.Remove(key)
 }
 
-func (c *typedIndexedCache[V]) RemoveByIndex(indexKey string) []string {
+func (c *typedIndexedCache[V]) RemoveByIndex(indexKey string) ([]string, error) {
 	return c.raw.RemoveByIndex(indexKey)
 }
 

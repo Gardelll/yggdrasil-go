@@ -315,7 +315,14 @@ func (u *userServiceImpl) Signout(username string, password string, ip string) e
 	user := model.User{}
 	if err := u.db.Where("email = ?", username).First(&user).Error; err == nil {
 		if bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password)) == nil {
-			u.tokenService.RemoveAll(user.ID)
+			if err := u.tokenService.RemoveAll(user.ID); err != nil {
+				log.Printf("Signout: failed to remove sessions: %v", err)
+				return util.YggdrasilError{
+					Status:       http.StatusServiceUnavailable,
+					ErrorCode:    "ServiceUnavailable",
+					ErrorMessage: "Unable to sign out. Try again.",
+				}
+			}
 			return nil
 		}
 	}

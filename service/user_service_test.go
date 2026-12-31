@@ -405,6 +405,27 @@ func newLoginTestService(t *testing.T) UserService {
 	return NewUserService(tokenService, regTokenService, db, profileKeyCache, nil, false)
 }
 
+type failingSessionRevocationCache struct {
+	cache.IndexedCache[*model.Token]
+}
+
+func (failingSessionRevocationCache) RemoveByIndex(string) ([]string, error) {
+	return nil, errors.New("synthetic session deletion failure")
+}
+
+func TestSignoutReportsSessionRevocationFailure(t *testing.T) {
+	u := newLoginTestService(t).(*userServiceImpl)
+	const email, password, ip = "alice@example.com", "password", "192.0.2.10"
+	if _, err := u.Register(context.Background(), email, password, "Alice", ip); err != nil {
+		t.Fatal(err)
+	}
+	u.tokenService = NewTokenService(failingSessionRevocationCache{cache.NewMemoryIndexedCache[*model.Token](16)})
+	var yggErr util.YggdrasilError
+	if err := u.Signout(email, password, ip); !errors.As(err, &yggErr) || yggErr.Status != http.StatusServiceUnavailable {
+		t.Fatalf("Signout returned %v, want service unavailable", err)
+	}
+}
+
 // isTooManyRequests returns true if err is a 429 YggdrasilError.
 func isTooManyRequests(err error) bool {
 	if err == nil {
