@@ -19,6 +19,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -377,6 +378,75 @@ func TestHasJoined_EscapesQueryParams(t *testing.T) {
 	if got.ip != ip {
 		t.Errorf("upstream got ip = %q, want %q (raw query: %s)",
 			got.ip, ip, got.raw)
+	}
+}
+
+func TestHasJoinedIgnoresInvalidSuccessResponses(t *testing.T) {
+	const profileID = "1234567890abcdef1234567890abcdef"
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "malformed JSON", body: "<html>Maintenance</html>"},
+		{name: "missing ID", body: `{"name":"Alice"}`},
+		{name: "missing name", body: `{"id":"` + profileID + `"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer bad.Close()
+			sendProfile := make(chan struct{})
+			good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case <-sendProfile:
+					_, _ = w.Write([]byte(`{"id":"` + profileID + `","name":"Alice"}`))
+				case <-r.Context().Done():
+				}
+			}))
+			defer good.Close()
+
+			svc, err := NewUpstreamService(&util.UpstreamConfig{PoolSize: 2, RetryInterval: 100, RecoveryTimeout: 60000}, []*util.UpstreamServiceConfig{
+				{Id: "bad", HasJoinedURL: bad.URL, Timeout: 5000},
+				{Id: "good", HasJoinedURL: good.URL, Timeout: 5000},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			result := make(chan error, 1)
+			go func() {
+				profile, err := svc.HasJoined(ctx, "Alice", "test-server", nil)
+				if err == nil && (profile == nil || profile.ID != profileID || profile.Name != "Alice") {
+					err = fmt.Errorf("unexpected joined profile: %+v", profile)
+				}
+				result <- err
+			}()
+
+			// Hold the valid response until the other response has been classified.
+			ticker := time.NewTicker(time.Millisecond)
+			defer ticker.Stop()
+			for {
+				if status := svc.GetUpstreamStatus()["bad"]; status.TotalRequests > 0 {
+					if status.SuccessCount != 0 {
+						t.Fatal("invalid profile was counted as a successful response")
+					}
+					break
+				}
+				select {
+				case <-ticker.C:
+				case <-ctx.Done():
+					t.Fatal("invalid response was not processed")
+				}
+			}
+			close(sendProfile)
+			if err := <-result; err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

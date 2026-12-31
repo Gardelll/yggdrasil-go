@@ -107,6 +107,8 @@ type UpstreamResponse struct {
 	IsSuccess  bool
 	Error      error
 	ErrorMsg   string
+
+	joinedProfile *dto.JoinedResponse
 }
 
 // AggregatedResult represents the aggregated result from multiple upstreams
@@ -521,6 +523,7 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 				upstreamResp.StatusCode = resp.StatusCode
 				upstreamResp.Body = resp.Body
 				upstreamResp.Error = resp.Error
+				upstreamResp.joinedProfile = resp.joinedProfile
 
 				if resp.IsSuccess {
 					// 成功路径不带 ErrorMsg：即便底层在 trailer / 部分响应里
@@ -542,8 +545,7 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 					if resp.Error != nil {
 						upstreamResp.ErrorMsg = resp.Error.Error()
 					}
-					// Non-2xx (and not a treat-as-success 204) — record the
-					// attempt but only trip the breaker for responses that
+					// Record unsuccessful attempts but only trip the breaker for responses that
 					// signal upstream health problems. 4xx like 404 is a
 					// legitimate per-request answer ("no such user/session")
 					// and must not disable the upstream for RecoveryTimeout.
@@ -856,7 +858,22 @@ func (u *upstreamService) HasJoined(ctx context.Context, username, serverId stri
 			q.Set("ip", *ipAddress)
 		}
 		parsedURL.RawQuery = q.Encode()
-		return u.doHTTPRequestWithFullURL(ctx, upstream, "GET", parsedURL.String(), nil)
+		resp, err := u.doHTTPRequestWithFullURL(ctx, upstream, "GET", parsedURL.String(), nil)
+		if err != nil || !resp.IsSuccess {
+			return resp, err
+		}
+
+		// A hasJoined response can win the race only if it contains a usable profile.
+		var profile dto.JoinedResponse
+		if err := json.Unmarshal(resp.Body, &profile); err != nil {
+			resp.Error = fmt.Errorf("failed to parse joined response: %w", err)
+		} else if profile.ID == "" || profile.Name == "" {
+			resp.Error = fmt.Errorf("%w: joined profile is missing its ID or name", ErrInvalidResponse)
+		} else {
+			resp.joinedProfile = &profile
+		}
+		resp.IsSuccess = resp.joinedProfile != nil
+		return resp, nil
 	})
 
 	// Log the request
@@ -878,13 +895,7 @@ func (u *upstreamService) HasJoined(ctx context.Context, username, serverId stri
 		return nil, result.Error
 	}
 
-	// Parse response
-	var joinedResp dto.JoinedResponse
-	if err := json.Unmarshal(result.PrimaryResult.Body, &joinedResp); err != nil {
-		return nil, fmt.Errorf("failed to parse joined response: %w", err)
-	}
-
-	return &joinedResp, nil
+	return result.PrimaryResult.joinedProfile, nil
 }
 
 // GetPublicKeys retrieves the public keys from upstream
