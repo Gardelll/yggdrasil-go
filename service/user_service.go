@@ -30,6 +30,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 	"golang.org/x/time/rate"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"log"
 	"net/http"
 	"regexp"
@@ -181,16 +182,19 @@ func (u *userServiceImpl) Login(username string, password string, clientToken *s
 	user := model.User{}
 	if err := u.db.Where("email = ?", username).First(&user).Error; err == nil {
 		if bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password)) == nil {
-			if !user.EmailVerified {
-				return nil, util.NewForbiddenOperationError("Email not verified")
-			}
-			var useClientToken string
-			if clientToken == nil || *clientToken == "" {
-				useClientToken = util.RandomUUID()
-			} else {
-				useClientToken = *clientToken
-			}
-			token, err := u.acquireSessionToken(&user, &useClientToken)
+			var token *model.Token
+			err := u.withLockedSessionUser(user.ID, func(current *model.User) error {
+				if current.Password != user.Password {
+					return util.NewForbiddenOperationError(util.MessageInvalidCredentials)
+				}
+				if !current.EmailVerified {
+					return util.NewForbiddenOperationError("Email not verified")
+				}
+				user = *current
+				var err error
+				token, err = u.acquireSessionToken(current, clientToken)
+				return err
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -218,6 +222,30 @@ func (u *userServiceImpl) acquireSessionToken(user *model.User, clientToken *str
 		return nil, sessionStorageError("Unable to issue a session. Try again.", err)
 	}
 	return token, nil
+}
+
+// Session issuance and signout share the database lock taken by a password reset's update.
+func (u *userServiceImpl) withLockedSessionUser(id uuid.UUID, use func(*model.User) error) error {
+	tx := u.db.Begin()
+	if tx.Error != nil {
+		return sessionStorageError("Unable to access the session account. Try again.", tx.Error)
+	}
+	// This transaction only holds a lock and has no changes to commit.
+	defer tx.Rollback()
+	if tx.Dialector.Name() == "sqlite" {
+		// SQLite has no SELECT FOR UPDATE. Start a write transaction before reading.
+		if err := tx.Model(&model.User{}).Where("id = ?", id).UpdateColumn("id", gorm.Expr("id")).Error; err != nil {
+			return sessionStorageError("Unable to access the session account. Try again.", err)
+		}
+	}
+	var user model.User
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&user, id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return util.NewIllegalArgumentError(util.MessageProfileNotFound)
+		}
+		return sessionStorageError("Unable to access the session account. Try again.", err)
+	}
+	return use(&user)
 }
 
 func sessionStorageError(message string, err error) error {
@@ -282,27 +310,19 @@ func (u *userServiceImpl) Refresh(accessToken string, clientToken *string, reque
 			return nil, util.NewForbiddenOperationError(util.MessageInvalidToken)
 		}
 
-		if err := u.db.First(&user, token.SelectedProfile.Id).Error; err != nil {
-			return nil, util.NewIllegalArgumentError(util.MessageProfileNotFound)
-		}
-		newToken, err := u.acquireSessionToken(&user, clientToken)
+		var newToken *model.Token
+		err := u.withLockedSessionUser(token.SelectedProfile.Id, func(current *model.User) error {
+			// The old session may have been revoked while waiting for the account lock.
+			if u.tokenService.VerifyToken(accessToken, clientToken) == model.Invalid {
+				return util.NewForbiddenOperationError(util.MessageInvalidToken)
+			}
+			user = *current
+			var err error
+			newToken, err = u.rotateSessionToken(current, accessToken, clientToken)
+			return err
+		})
 		if err != nil {
 			return nil, err
-		}
-		// Only the request that actually removes the old token may return a replacement.
-		// Store the replacement first so a failed write leaves the old session usable.
-		removed, err := u.tokenService.RemoveAccessToken(accessToken)
-		if !removed {
-			if _, cleanupErr := u.tokenService.RemoveAccessToken(newToken.AccessToken); cleanupErr != nil {
-				log.Printf("Refresh: failed to discard an unused replacement session: %v", cleanupErr)
-			}
-			if err != nil {
-				return nil, sessionStorageError("Unable to refresh the session. Try again.", err)
-			}
-			return nil, util.NewForbiddenOperationError(util.MessageInvalidToken)
-		}
-		if err != nil {
-			log.Printf("Refresh: old session revoked, but index cleanup failed: %v", err)
 		}
 		simpleResponse := newToken.SelectedProfile.ToSimpleResponse()
 		var response = LoginResponse{
@@ -319,6 +339,28 @@ func (u *userServiceImpl) Refresh(accessToken string, clientToken *string, reque
 	} else {
 		return nil, util.NewForbiddenOperationError(util.MessageInvalidToken)
 	}
+}
+
+func (u *userServiceImpl) rotateSessionToken(user *model.User, accessToken string, clientToken *string) (*model.Token, error) {
+	// Store the replacement first so a failed write leaves the old session usable.
+	newToken, err := u.acquireSessionToken(user, clientToken)
+	if err != nil {
+		return nil, err
+	}
+	removed, err := u.tokenService.RemoveAccessToken(accessToken)
+	if !removed {
+		if _, cleanupErr := u.tokenService.RemoveAccessToken(newToken.AccessToken); cleanupErr != nil {
+			log.Printf("Refresh: failed to discard an unused replacement session: %v", cleanupErr)
+		}
+		if err != nil {
+			return nil, sessionStorageError("Unable to refresh the session. Try again.", err)
+		}
+		return nil, util.NewForbiddenOperationError(util.MessageInvalidToken)
+	}
+	if err != nil {
+		log.Printf("Refresh: old session revoked, but index cleanup failed: %v", err)
+	}
+	return newToken, nil
 }
 
 func (u *userServiceImpl) Validate(accessToken string, clientToken *string) error {
@@ -350,10 +392,15 @@ func (u *userServiceImpl) Signout(username string, password string, ip string) e
 	user := model.User{}
 	if err := u.db.Where("email = ?", username).First(&user).Error; err == nil {
 		if bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password)) == nil {
-			if err := u.tokenService.RemoveAll(user.ID); err != nil {
-				return sessionStorageError("Unable to sign out. Try again.", err)
-			}
-			return nil
+			return u.withLockedSessionUser(user.ID, func(current *model.User) error {
+				if current.Password != user.Password {
+					return util.NewForbiddenOperationError(util.MessageInvalidCredentials)
+				}
+				if err := u.tokenService.RemoveAll(current.ID); err != nil {
+					return sessionStorageError("Unable to sign out. Try again.", err)
+				}
+				return nil
+			})
 		}
 	}
 	return util.NewForbiddenOperationError(util.MessageInvalidCredentials)

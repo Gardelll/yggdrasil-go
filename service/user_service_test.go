@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -441,17 +442,20 @@ func TestSessionDeletionFailureIsReported(t *testing.T) {
 	}
 }
 
-type synchronizedSessionWrites struct {
-	cache.IndexedCache[*model.Token]
+type synchronizedSessionReads struct {
+	TokenService
+	checks  atomic.Int32
 	started chan struct{}
 	resume  chan struct{}
 }
 
-func (c synchronizedSessionWrites) SetWithIndex(key string, value *model.Token, ttl time.Duration, indexKey string) error {
-	err := c.IndexedCache.SetWithIndex(key, value, ttl, indexKey)
-	c.started <- struct{}{}
-	<-c.resume
-	return err
+func (s *synchronizedSessionReads) VerifyToken(accessToken string, clientToken *string) model.AvailableLevel {
+	level := s.TokenService.VerifyToken(accessToken, clientToken)
+	if s.checks.Add(1) <= 2 {
+		s.started <- struct{}{}
+		<-s.resume
+	}
+	return level
 }
 
 func TestConcurrentRefreshProducesOneUsableSession(t *testing.T) {
@@ -469,8 +473,8 @@ func TestConcurrentRefreshProducesOneUsableSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	shared := synchronizedSessionWrites{
-		u.tokenService.(*tokenStore).tokenCache, make(chan struct{}, 2), make(chan struct{}),
+	shared := &synchronizedSessionReads{
+		TokenService: u.tokenService, started: make(chan struct{}, 2), resume: make(chan struct{}),
 	}
 	release := sync.OnceFunc(func() { close(shared.resume) })
 	defer release()
@@ -480,7 +484,7 @@ func TestConcurrentRefreshProducesOneUsableSession(t *testing.T) {
 	}
 	results := make(chan result, 2)
 	for range 2 {
-		instance := &userServiceImpl{db: u.db, tokenService: NewTokenService(shared)}
+		instance := &userServiceImpl{db: u.db, tokenService: shared}
 		go func() {
 			response, err := instance.Refresh(old.AccessToken, &old.ClientToken, false, nil)
 			results <- result{response, err}
@@ -491,7 +495,7 @@ func TestConcurrentRefreshProducesOneUsableSession(t *testing.T) {
 		select {
 		case <-shared.started:
 		case <-deadline:
-			t.Fatal("both refreshes did not write their candidate session")
+			t.Fatal("both refreshes did not validate the original session")
 		}
 	}
 	release()
@@ -517,8 +521,131 @@ func TestConcurrentRefreshProducesOneUsableSession(t *testing.T) {
 	if err := u.Validate(winner.AccessToken, &winner.ClientToken); err != nil {
 		t.Fatalf("winning session is invalid: %v", err)
 	}
-	if members := shared.GetByIndex(winner.SelectedProfile.Id); len(members) != 1 || members[0] != winner.AccessToken {
+	if members := u.tokenService.(*tokenStore).tokenCache.GetByIndex(winner.SelectedProfile.Id); len(members) != 1 || members[0] != winner.AccessToken {
 		t.Fatal("a concurrent refresh left an extra session")
+	}
+}
+
+type pausedRevocationCache struct {
+	cache.IndexedCache[*model.Token]
+	snapshotTaken chan struct{}
+	resume        chan struct{}
+	sessionIssued chan struct{}
+}
+
+func (c pausedRevocationCache) SetWithIndex(key string, value *model.Token, ttl time.Duration, indexKey string) error {
+	c.sessionIssued <- struct{}{}
+	return c.IndexedCache.SetWithIndex(key, value, ttl, indexKey)
+}
+
+func (c pausedRevocationCache) RemoveByIndex(indexKey string) ([]string, error) {
+	// Model Redis, which deletes the entries in its SMEMBERS snapshot.
+	members := c.GetByIndex(indexKey)
+	close(c.snapshotTaken)
+	<-c.resume
+	for _, key := range members {
+		if _, err := c.RemoveWithError(key); err != nil {
+			return nil, err
+		}
+	}
+	return members, nil
+}
+
+func TestPasswordResetPreventsConcurrentSessionRefresh(t *testing.T) {
+	dsn := "file:" + filepath.Join(t.TempDir(), "account.sqlite") + "?_journal_mode=WAL&_busy_timeout=5000"
+	openDB := func() *gorm.DB {
+		t.Helper()
+		db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool, err := db.DB()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = pool.Close() })
+		return db
+	}
+	resetDB, refreshDB := openDB(), openDB()
+	if err := resetDB.AutoMigrate(&model.User{}); err != nil {
+		t.Fatal(err)
+	}
+	const email = "alice@example.com"
+	account := model.User{ID: uuid.New(), Email: email, ProfileName: "Alice"}
+	if err := resetDB.Create(&account).Error; err != nil {
+		t.Fatal(err)
+	}
+	sessions := cache.NewMemoryIndexedCache[*model.Token](16)
+	old, err := NewTokenService(sessions).AcquireToken(&account, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared := pausedRevocationCache{
+		sessions, make(chan struct{}), make(chan struct{}), make(chan struct{}, 1),
+	}
+	resume := sync.OnceFunc(func() { close(shared.resume) })
+	defer resume()
+	resetCache := cache.NewMemoryCache[model.RegToken](16)
+	token := model.NewRegToken(email)
+	token.Type = uint(ResetPasswordToken)
+	if err := resetCache.Set(token.AccessToken, token, regTokenTTL); err != nil {
+		t.Fatal(err)
+	}
+	resetter := &userServiceImpl{
+		db: resetDB, tokenService: NewTokenService(shared),
+		regTokenService: NewRegTokenService(resetCache, &SmtpConfig{Enabled: true}),
+	}
+	refresher := &userServiceImpl{db: refreshDB, tokenService: NewTokenService(shared)}
+	lockAttempted := make(chan struct{})
+	if err := refreshDB.Callback().Update().Before("gorm:update").Register("test:session_lock", func(*gorm.DB) {
+		close(lockAttempted)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resetResult := make(chan error, 1)
+	go func() { resetResult <- resetter.ResetPassword(email, "new-password", token.AccessToken) }()
+	deadline := time.After(5 * time.Second)
+	select {
+	case <-shared.snapshotTaken:
+	case err := <-resetResult:
+		t.Fatalf("reset exited before revocation: %v", err)
+	case <-deadline:
+		t.Fatal("reset did not reach revocation")
+	}
+
+	refreshResult := make(chan error, 1)
+	go func() {
+		_, err := refresher.Refresh(old.AccessToken, &old.ClientToken, false, nil)
+		refreshResult <- err
+	}()
+	select {
+	case <-lockAttempted:
+	case <-shared.sessionIssued:
+		t.Fatal("refresh issued a session while password reset was revoking its snapshot")
+	case err := <-refreshResult:
+		t.Fatalf("refresh exited before attempting the account lock: %v", err)
+	case <-deadline:
+		t.Fatal("refresh did not attempt to lock the account")
+	}
+	resume()
+	select {
+	case err := <-resetResult:
+		if err != nil {
+			t.Fatalf("reset: %v", err)
+		}
+	case <-deadline:
+		t.Fatal("password reset did not finish")
+	}
+	select {
+	case err := <-refreshResult:
+		if err == nil || err.Error() != util.MessageInvalidToken {
+			t.Fatalf("refresh after reset returned %v, want invalid token", err)
+		}
+	case <-deadline:
+		t.Fatal("refresh did not finish")
+	}
+	if members := sessions.GetByIndex(util.UnsignedString(account.ID)); len(members) != 0 {
+		t.Fatal("password reset left a session in the index")
 	}
 }
 

@@ -56,7 +56,9 @@ func (s *sessionStore) JoinServer(ctx context.Context, accessToken string, serve
 			return util.NewForbiddenOperationError(util.MessageInvalidToken)
 		}
 		session := model.NewAuthenticationSession(serverId, token, ip)
-		_ = s.sessionCache.Set(serverId, &session, sessionTTL)
+		if err := s.sessionCache.Set(serverId, &session, sessionTTL); err != nil {
+			return sessionStorageError("Unable to record the join session. Try again.", err)
+		}
 	} else {
 		// Use upstream service if configured (tasks.md T018)
 		// Forward the join request to upstream authentication service
@@ -74,8 +76,10 @@ func (s *sessionStore) JoinServer(ctx context.Context, accessToken string, serve
 
 func (s *sessionStore) HasJoinedServer(ctx context.Context, serverId string, username string, ip string, textureBaseUrl string) (*dto.CompleteProfileResponse, error) {
 	if session, ok := s.sessionCache.Get(serverId); ok {
-		if !(session.HasExpired() && s.sessionCache.Remove(serverId)) &&
-			(ip == "" || ip == session.Ip) && (session.Token.SelectedProfile.Name == username) {
+		if session.HasExpired() {
+			s.sessionCache.Remove(serverId)
+		} else if (ip == "" || ip == session.Ip) && session.Token.SelectedProfile.Name == username &&
+			s.tokenService.VerifyToken(session.Token.AccessToken, nil) == model.Valid {
 			return session.Token.SelectedProfile.ToCompleteResponse(true, textureBaseUrl)
 		}
 	} else {
