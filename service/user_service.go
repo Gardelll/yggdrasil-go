@@ -215,14 +215,18 @@ func (u *userServiceImpl) Login(username string, password string, clientToken *s
 func (u *userServiceImpl) acquireSessionToken(user *model.User, clientToken *string) (*model.Token, error) {
 	token, err := u.tokenService.AcquireToken(user, clientToken, nil)
 	if err != nil {
-		log.Printf("Failed to issue session token: %v", err)
-		return nil, util.YggdrasilError{
-			Status:       http.StatusServiceUnavailable,
-			ErrorCode:    "ServiceUnavailable",
-			ErrorMessage: "Unable to issue a session. Try again.",
-		}
+		return nil, sessionStorageError("Unable to issue a session. Try again.", err)
 	}
 	return token, nil
+}
+
+func sessionStorageError(message string, err error) error {
+	log.Printf("%s: %v", message, err)
+	return util.YggdrasilError{
+		Status:       http.StatusServiceUnavailable,
+		ErrorCode:    "ServiceUnavailable",
+		ErrorMessage: message,
+	}
 }
 
 func (u *userServiceImpl) ChangeProfile(ctx context.Context, accessToken string, clientToken *string, changeTo string) error {
@@ -285,7 +289,21 @@ func (u *userServiceImpl) Refresh(accessToken string, clientToken *string, reque
 		if err != nil {
 			return nil, err
 		}
-		u.tokenService.RemoveAccessToken(accessToken)
+		// Only the request that actually removes the old token may return a replacement.
+		// Store the replacement first so a failed write leaves the old session usable.
+		removed, err := u.tokenService.RemoveAccessToken(accessToken)
+		if !removed {
+			if _, cleanupErr := u.tokenService.RemoveAccessToken(newToken.AccessToken); cleanupErr != nil {
+				log.Printf("Refresh: failed to discard an unused replacement session: %v", cleanupErr)
+			}
+			if err != nil {
+				return nil, sessionStorageError("Unable to refresh the session. Try again.", err)
+			}
+			return nil, util.NewForbiddenOperationError(util.MessageInvalidToken)
+		}
+		if err != nil {
+			log.Printf("Refresh: old session revoked, but index cleanup failed: %v", err)
+		}
 		simpleResponse := newToken.SelectedProfile.ToSimpleResponse()
 		var response = LoginResponse{
 			AccessToken:       newToken.AccessToken,
@@ -313,7 +331,9 @@ func (u *userServiceImpl) Validate(accessToken string, clientToken *string) erro
 
 func (u *userServiceImpl) Invalidate(accessToken string) error {
 	if len(accessToken) <= 36 {
-		u.tokenService.RemoveAccessToken(accessToken)
+		if _, err := u.tokenService.RemoveAccessToken(accessToken); err != nil {
+			return sessionStorageError("Unable to invalidate the session. Try again.", err)
+		}
 		return nil
 	}
 	return util.NewForbiddenOperationError(util.MessageInvalidToken)
@@ -331,12 +351,7 @@ func (u *userServiceImpl) Signout(username string, password string, ip string) e
 	if err := u.db.Where("email = ?", username).First(&user).Error; err == nil {
 		if bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password)) == nil {
 			if err := u.tokenService.RemoveAll(user.ID); err != nil {
-				log.Printf("Signout: failed to remove sessions: %v", err)
-				return util.YggdrasilError{
-					Status:       http.StatusServiceUnavailable,
-					ErrorCode:    "ServiceUnavailable",
-					ErrorMessage: "Unable to sign out. Try again.",
-				}
+				return sessionStorageError("Unable to sign out. Try again.", err)
 			}
 			return nil
 		}
@@ -527,7 +542,7 @@ func (u *userServiceImpl) ResetPassword(email string, password string, accessTok
 	if len(password) > 72 { // bcrypt's maximum input length is in bytes.
 		return util.NewIllegalArgumentError("bad format(password too long)")
 	}
-	tokenEmail, err := u.regTokenService.VerifyToken(accessToken, ResetPasswordToken)
+	tokenEmail, err := u.regTokenService.CheckToken(accessToken, ResetPasswordToken)
 	if err != nil {
 		return err
 	}
@@ -539,12 +554,17 @@ func (u *userServiceImpl) ResetPassword(email string, password string, accessTok
 	if err != nil {
 		return err
 	}
-	user.Password = string(hashedPass)
-	user.EmailVerified = true
-	return u.db.Model(&user).Updates(model.User{
-		EmailVerified: user.EmailVerified,
-		Password:      user.Password,
-	}).Error
+	return u.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&user).Updates(model.User{EmailVerified: true, Password: string(hashedPass)}).Error; err != nil {
+			return err
+		}
+		if err := u.tokenService.RemoveAll(user.ID); err != nil {
+			return sessionStorageError("Unable to revoke sessions during password reset. Try again.", err)
+		}
+		// Roll back the password write if a concurrent reset already used the token.
+		_, err := u.regTokenService.VerifyToken(accessToken, ResetPasswordToken)
+		return err
+	})
 }
 
 // allow looks up (or creates) a token-bucket limiter for the given cache key

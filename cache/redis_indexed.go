@@ -4,6 +4,7 @@ package cache
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -88,21 +89,32 @@ func (r *redisRawIndexedCache) ReplaceRaw(key string, data []byte) (bool, error)
 }
 
 func (r *redisRawIndexedCache) Remove(key string) bool {
+	removed, _ := r.RemoveWithError(key)
+	return removed
+}
+
+func (r *redisRawIndexedCache) RemoveWithError(key string) (bool, error) {
 	ctx := context.Background()
-	// Look up the indexKey associated with this cache key so we can SREM it
-	// from the index set. Without this step the index set retains stale
-	// members and GetByIndex returns ghost keys.
-	indexKey, _ := r.client.Get(ctx, r.metaKey(key)).Result()
-	pipe := r.client.Pipeline()
-	delCmd := pipe.Del(ctx, r.key(key))
-	if indexKey != "" {
-		pipe.SRem(ctx, r.idxKey(indexKey), key)
-		pipe.Del(ctx, r.metaKey(key))
+	indexKey, err := r.client.Get(ctx, r.metaKey(key)).Result()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return false, fmt.Errorf("read cache index for entry: %w", err)
 	}
-	if _, err := pipe.Exec(ctx); err != nil {
-		return false
+	deleted, err := r.client.Del(ctx, r.key(key)).Result()
+	if err != nil {
+		return false, fmt.Errorf("delete cache entry: %w", err)
 	}
-	return delCmd.Val() > 0
+	removed := deleted > 0
+	if indexKey == "" {
+		return removed, nil
+	}
+	// Keep the reverse mapping if SREM fails so a retry can finish the cleanup.
+	if err := r.client.SRem(ctx, r.idxKey(indexKey), key).Err(); err != nil {
+		return removed, fmt.Errorf("remove cache index member: %w", err)
+	}
+	if err := r.client.Del(ctx, r.metaKey(key)).Err(); err != nil {
+		return removed, fmt.Errorf("delete cache index metadata: %w", err)
+	}
+	return removed, nil
 }
 
 func (r *redisRawIndexedCache) RemoveByIndex(indexKey string) ([]string, error) {

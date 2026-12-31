@@ -38,6 +38,7 @@ const regTokenTTL = model.RegTokenTTL
 
 type RegTokenService interface {
 	SendTokenEmail(tokenType RegTokenType, email string) error
+	CheckToken(accessToken string, expected RegTokenType) (string, error)
 	// VerifyToken 校验访问令牌是否存在、未过期，且其用途（type）与调用方
 	// 期望的 expected 一致；一致才会从缓存中移除并返回令牌绑定的邮箱。
 	// expected 用于阻止 register/reset 令牌被混用。
@@ -268,7 +269,7 @@ func (r *regTokenServiceImpl) sendTokenEmail(ctx context.Context, tokenType RegT
 	return nil
 }
 
-func (r *regTokenServiceImpl) VerifyToken(accessToken string, expected RegTokenType) (string, error) {
+func (r *regTokenServiceImpl) CheckToken(accessToken string, expected RegTokenType) (string, error) {
 	regToken, ok := r.tokenCache.Get(accessToken)
 	if !ok {
 		return "", util.NewIllegalArgumentError(util.MessageInvalidToken)
@@ -284,12 +285,19 @@ func (r *regTokenServiceImpl) VerifyToken(accessToken string, expected RegTokenT
 	if RegTokenType(regToken.Type) != expected {
 		return "", util.NewIllegalArgumentError(util.MessageInvalidToken)
 	}
+	return regToken.Email, nil
+}
 
+func (r *regTokenServiceImpl) VerifyToken(accessToken string, expected RegTokenType) (string, error) {
+	email, err := r.CheckToken(accessToken, expected)
+	if err != nil {
+		return "", err
+	}
 	// The immutable token is consumed only by the caller whose deletion succeeds.
 	if !r.tokenCache.Remove(accessToken) {
 		return "", util.NewIllegalArgumentError(util.MessageInvalidToken)
 	}
-	return regToken.Email, nil
+	return email, nil
 }
 
 func (r *regTokenServiceImpl) IsSmtpEnabled() bool {

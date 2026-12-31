@@ -96,6 +96,52 @@ func TestRedisIndexedCacheRemoveClearsIndex(t *testing.T) {
 	testIndexedCacheRemoveClearsIndex(t, c, "redis_indexed")
 }
 
+func TestRedisRemoveWithErrorPreservesFailedRevocationForRetry(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	c := newRedisRawIndexedCache(client, "remove_test:")
+	const key, index = "session", "profile"
+	if err := c.SetRawWithIndex(key, []byte("value"), time.Minute, index); err != nil {
+		t.Fatal(err)
+	}
+	mr.Server().SetPreHook(func(peer *server.Peer, cmd string, args ...string) bool {
+		if strings.EqualFold(cmd, "del") && slices.Contains(args, c.key(key)) {
+			peer.WriteError("ERR synthetic delete failure")
+			return true
+		}
+		return false
+	})
+	if removed, err := c.RemoveWithError(key); removed || err == nil {
+		t.Fatalf("RemoveWithError returned (%t, %v), want a deletion error", removed, err)
+	}
+	if !mr.Exists(c.key(key)) || !mr.Exists(c.metaKey(key)) || !slices.Contains(c.GetByIndex(index), key) {
+		t.Fatal("the failed removal discarded the key or its index")
+	}
+
+	mr.Server().SetPreHook(func(peer *server.Peer, cmd string, args ...string) bool {
+		if strings.EqualFold(cmd, "srem") {
+			peer.WriteError("ERR synthetic index cleanup failure")
+			return true
+		}
+		return false
+	})
+	if removed, err := c.RemoveWithError(key); !removed || err == nil {
+		t.Fatalf("RemoveWithError returned (%t, %v), want deleted with cleanup error", removed, err)
+	}
+	if mr.Exists(c.key(key)) || !mr.Exists(c.metaKey(key)) {
+		t.Fatal("the session must be revoked while metadata remains available for retry")
+	}
+
+	mr.Server().SetPreHook(nil)
+	if removed, err := c.RemoveWithError(key); removed || err != nil {
+		t.Fatalf("retry returned (%t, %v), want already revoked", removed, err)
+	}
+	if mr.Exists(c.metaKey(key)) || mr.Exists(c.idxKey(index)) {
+		t.Fatal("retry left stale index data")
+	}
+}
+
 func TestRedisRemoveByIndexUsesClusterSafeDeletes(t *testing.T) {
 	mr := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})

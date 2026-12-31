@@ -104,6 +104,10 @@ func (m *MemoryIndexedCache[V]) Remove(key string) bool {
 	return m.cache.Remove(key)
 }
 
+func (m *MemoryIndexedCache[V]) RemoveWithError(key string) (bool, error) {
+	return m.Remove(key), nil
+}
+
 func (m *MemoryIndexedCache[V]) RemoveByIndex(indexKey string) ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -130,6 +130,10 @@ func (c *jsonRoundTripTokenCache) Remove(key string) bool {
 	return true
 }
 
+func (c *jsonRoundTripTokenCache) RemoveWithError(key string) (bool, error) {
+	return c.Remove(key), nil
+}
+
 func (c *jsonRoundTripTokenCache) RemoveByIndex(indexKey string) ([]string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

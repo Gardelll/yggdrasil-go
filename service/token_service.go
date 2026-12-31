@@ -32,7 +32,7 @@ const tokenTTL = 30 * 24 * time.Hour // 30 days, matches Token.GetAvailableLevel
 
 type TokenService interface {
 	RemoveToken(token *model.Token)
-	RemoveAccessToken(accessToken string)
+	RemoveAccessToken(accessToken string) (bool, error)
 	RemoveAll(profileId uuid.UUID) error
 	AcquireToken(user *model.User, clientToken *string, profile *model.Profile) (*model.Token, error)
 	VerifyToken(accessToken string, clientToken *string) model.AvailableLevel
@@ -54,8 +54,8 @@ func (t *tokenStore) RemoveToken(token *model.Token) {
 	t.RemoveAccessToken(token.AccessToken)
 }
 
-func (t *tokenStore) RemoveAccessToken(accessToken string) {
-	t.tokenCache.Remove(accessToken)
+func (t *tokenStore) RemoveAccessToken(accessToken string) (bool, error) {
+	return t.tokenCache.RemoveWithError(accessToken)
 }
 
 func (t *tokenStore) RemoveAll(profileId uuid.UUID) error {

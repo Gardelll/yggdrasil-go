@@ -381,6 +381,204 @@ func TestSignoutReportsSessionRevocationFailure(t *testing.T) {
 	}
 }
 
+type failingSingleSessionRevocationCache struct {
+	cache.IndexedCache[*model.Token]
+	key string
+}
+
+func (c failingSingleSessionRevocationCache) RemoveWithError(key string) (bool, error) {
+	if key == c.key {
+		return false, errors.New("synthetic session deletion failure")
+	}
+	return c.IndexedCache.RemoveWithError(key)
+}
+
+func TestSessionDeletionFailureIsReported(t *testing.T) {
+	u := newLoginTestService(t).(*userServiceImpl)
+	const email, password, ip = "alice@example.com", "password", "192.0.2.10"
+	if _, err := u.Register(context.Background(), email, password, "Alice", ip); err != nil {
+		t.Fatal(err)
+	}
+	old, err := u.Login(email, password, nil, false, ip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := u.tokenService
+	cache := store.(*tokenStore).tokenCache
+	oldToken, ok := store.GetToken(old.AccessToken)
+	if !ok {
+		t.Fatal("login did not create a session")
+	}
+	u.tokenService = NewTokenService(failingSingleSessionRevocationCache{cache, old.AccessToken})
+	assertUnavailable := func(err error) {
+		t.Helper()
+		var yggErr util.YggdrasilError
+		if !errors.As(err, &yggErr) || yggErr.Status != http.StatusServiceUnavailable {
+			t.Fatalf("got %v, want service unavailable", err)
+		}
+	}
+	assertUnavailable(u.Invalidate(old.AccessToken))
+	refreshed, err := u.Refresh(old.AccessToken, &old.ClientToken, false, nil)
+	if refreshed != nil {
+		t.Fatal("refresh returned a replacement session after deletion failed")
+	}
+	assertUnavailable(err)
+	if members := cache.GetByIndex(util.UnsignedString(oldToken.SelectedProfile.Id)); len(members) != 1 || members[0] != old.AccessToken {
+		t.Fatal("a failed refresh did not discard its unused session")
+	}
+	if err := u.Validate(old.AccessToken, &old.ClientToken); err != nil {
+		t.Fatalf("failed invalidation revoked the original session: %v", err)
+	}
+
+	u.tokenService = store
+	for range 2 {
+		if err := u.Invalidate(old.AccessToken); err != nil {
+			t.Fatalf("retry invalidation: %v", err)
+		}
+	}
+	if err := u.Validate(old.AccessToken, &old.ClientToken); err == nil {
+		t.Fatal("successful invalidation left the session active")
+	}
+}
+
+type synchronizedSessionWrites struct {
+	cache.IndexedCache[*model.Token]
+	started chan struct{}
+	resume  chan struct{}
+}
+
+func (c synchronizedSessionWrites) SetWithIndex(key string, value *model.Token, ttl time.Duration, indexKey string) error {
+	err := c.IndexedCache.SetWithIndex(key, value, ttl, indexKey)
+	c.started <- struct{}{}
+	<-c.resume
+	return err
+}
+
+func TestConcurrentRefreshProducesOneUsableSession(t *testing.T) {
+	u := newLoginTestService(t).(*userServiceImpl)
+	db, err := u.db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1) // Both requests must see the same in-memory SQLite database.
+	const email, password, ip = "alice@example.com", "password", "192.0.2.10"
+	if _, err := u.Register(context.Background(), email, password, "Alice", ip); err != nil {
+		t.Fatal(err)
+	}
+	old, err := u.Login(email, password, nil, false, ip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared := synchronizedSessionWrites{
+		u.tokenService.(*tokenStore).tokenCache, make(chan struct{}, 2), make(chan struct{}),
+	}
+	release := sync.OnceFunc(func() { close(shared.resume) })
+	defer release()
+	type result struct {
+		response *LoginResponse
+		err      error
+	}
+	results := make(chan result, 2)
+	for range 2 {
+		instance := &userServiceImpl{db: u.db, tokenService: NewTokenService(shared)}
+		go func() {
+			response, err := instance.Refresh(old.AccessToken, &old.ClientToken, false, nil)
+			results <- result{response, err}
+		}()
+	}
+	deadline := time.After(2 * time.Second)
+	for range 2 {
+		select {
+		case <-shared.started:
+		case <-deadline:
+			t.Fatal("both refreshes did not write their candidate session")
+		}
+	}
+	release()
+	var winner *LoginResponse
+	for range 2 {
+		select {
+		case result := <-results:
+			if result.err == nil {
+				if winner != nil || result.response == nil {
+					t.Fatal("expected exactly one refresh response")
+				}
+				winner = result.response
+			} else if result.response != nil || result.err.Error() != util.MessageInvalidToken {
+				t.Fatalf("losing refresh returned %v", result.err)
+			}
+		case <-deadline:
+			t.Fatal("refresh did not finish")
+		}
+	}
+	if winner == nil {
+		t.Fatal("both refreshes failed")
+	}
+	if err := u.Validate(winner.AccessToken, &winner.ClientToken); err != nil {
+		t.Fatalf("winning session is invalid: %v", err)
+	}
+	if members := shared.GetByIndex(winner.SelectedProfile.Id); len(members) != 1 || members[0] != winner.AccessToken {
+		t.Fatal("a concurrent refresh left an extra session")
+	}
+}
+
+func TestResetPasswordRevokesSessionsAndRetriesAfterCacheFailure(t *testing.T) {
+	u := newLoginTestService(t).(*userServiceImpl)
+	const email, password, ip = "alice@example.com", "password", "192.0.2.10"
+	if _, err := u.Register(context.Background(), email, password, "Alice", ip); err != nil {
+		t.Fatal(err)
+	}
+	var sessions []*LoginResponse
+	for range 2 {
+		session, err := u.Login(email, password, nil, false, ip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sessions = append(sessions, session)
+	}
+	var original model.User
+	if err := u.db.First(&original, "email = ?", email).Error; err != nil {
+		t.Fatal(err)
+	}
+	resetCache := cache.NewMemoryCache[model.RegToken](16)
+	token := model.NewRegToken(email)
+	token.Type = uint(ResetPasswordToken)
+	if err := resetCache.Set(token.AccessToken, token, regTokenTTL); err != nil {
+		t.Fatal(err)
+	}
+	u.regTokenService = NewRegTokenService(resetCache, &SmtpConfig{Enabled: true})
+	store := u.tokenService
+	u.tokenService = NewTokenService(failingSessionRevocationCache{store.(*tokenStore).tokenCache})
+	const newPassword = "updated-password"
+	var yggErr util.YggdrasilError
+	if err := u.ResetPassword(email, newPassword, token.AccessToken); !errors.As(err, &yggErr) || yggErr.Status != http.StatusServiceUnavailable {
+		t.Fatalf("reset returned %v, want service unavailable", err)
+	}
+	var afterFailure model.User
+	if err := u.db.First(&afterFailure, "id = ?", original.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if afterFailure.Password != original.Password {
+		t.Fatal("failed session revocation committed the new password")
+	}
+
+	u.tokenService = store
+	if err := u.ResetPassword(email, newPassword, token.AccessToken); err != nil {
+		t.Fatalf("retry with the same reset token failed: %v", err)
+	}
+	for _, session := range sessions {
+		if err := u.Validate(session.AccessToken, &session.ClientToken); err == nil {
+			t.Error("a session created before password reset is still valid")
+		}
+	}
+	if _, err := u.Login(email, newPassword, nil, false, ip); err != nil {
+		t.Fatalf("login with the reset password failed: %v", err)
+	}
+	if _, ok := resetCache.Get(token.AccessToken); ok {
+		t.Error("successful reset did not consume the link")
+	}
+}
+
 type partiallyFailingSessionCache struct {
 	cache.IndexedCache[*model.Token]
 	attemptedKey string
