@@ -292,7 +292,11 @@ func NewUpstreamService(config *util.UpstreamConfig, upstreamConfigs []*util.Ups
 			continue
 		}
 
-		client, err := util.BuildUpstreamHTTPClient(cfg.Proxy, 30*time.Second)
+		// Leave client.Timeout at 0 because DoHTTPRequestWithContext already
+		// bounds each attempt using upstream.Timeout via context.WithTimeout.
+		// A hardcoded 30s client.Timeout would otherwise truncate timeouts > 30s
+		// and race with the batch deadline at exactly 30s.
+		client, err := util.BuildUpstreamHTTPClient(cfg.Proxy, 0)
 		if err != nil {
 			return nil, fmt.Errorf("upstream %s: build http client: %w", cfg.Id, err)
 		}
@@ -391,6 +395,36 @@ func (u *upstreamService) markUpstreamUnavailable(state *UpstreamServiceState, o
 // Only 5xx and 429 (rate-limited) count as health signals.
 func isUpstreamHealthError(statusCode int) bool {
 	return statusCode >= 500 || statusCode == http.StatusTooManyRequests
+}
+
+// isLookupMissStatus reports whether statusCode is a legitimate "not found"
+// lookup miss for the given operation (and thus evidence that the endpoint is
+// healthy without counting as a profile match). Mojang's sessionserver returns
+// 204 while api.minecraftservices.com returns 404.
+func isLookupMissStatus(operation string, statusCode int) bool {
+	if operation == OpGetPublicKeys {
+		return false
+	}
+	if statusCode == http.StatusNoContent {
+		return true
+	}
+	if statusCode == http.StatusNotFound &&
+		(operation == OpLookupProfile || operation == OpLookupByName || operation == OpLookupByUUID) {
+		return true
+	}
+	return false
+}
+
+// requestDeadline returns a batch deadline that gives every configured upstream
+// room to hit its own per-upstream timeout before the batch context expires.
+func (u *upstreamService) requestDeadline() time.Time {
+	budget := 30 * time.Second
+	for _, state := range u.upstreams {
+		if needed := state.Timeout + 5*time.Second; needed > budget {
+			budget = needed
+		}
+	}
+	return time.Now().Add(budget)
 }
 
 func (u *upstreamService) markUpstreamAvailable(state *UpstreamServiceState, operation string) {
@@ -558,16 +592,18 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 					state.TotalDuration += duration
 					state.mu.Unlock()
 
-					// Limit transport-error tripping to hasJoined so operations
-					// like public key collection can still retry partial results.
+					// Transport errors trip the circuit breaker for all lookup
+					// operations except GetPublicKeys, which retries partial
+					// key collection on subsequent requests.
 					if isUpstreamHealthError(resp.StatusCode) ||
-						(req.Operation == OpHasJoined && resp.transportFailure) {
+						(req.Operation != OpGetPublicKeys && resp.transportFailure) {
 						failErr := resp.Error
 						if failErr == nil {
 							failErr = fmt.Errorf("upstream HTTP %d", resp.StatusCode)
 						}
 						u.markUpstreamUnavailable(state, req.Operation, failErr)
-					} else if req.Operation != OpGetPublicKeys && resp.StatusCode == http.StatusNoContent && resp.Error == nil {
+					} else if !resp.transportFailure && isLookupMissStatus(req.Operation, resp.StatusCode) &&
+						(resp.StatusCode != http.StatusNoContent || resp.Error == nil) {
 						// A lookup miss is still evidence that the endpoint recovered.
 						u.markUpstreamAvailable(state, req.Operation)
 					}
@@ -576,7 +612,14 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 
 			if query.probe {
 				state.mu.Lock()
-				state.circuit(req.Operation).probeInFlight = false
+				circuit := state.circuit(req.Operation)
+				circuit.probeInFlight = false
+				// If a post-cooldown probe finished without recovering and was
+				// not canceled by the caller, push retryAt forward so we don't
+				// probe on every subsequent request without backoff.
+				if !circuit.retryAt.IsZero() && ctx.Err() == nil && !time.Now().Before(circuit.retryAt) {
+					circuit.retryAt = time.Now().Add(time.Duration(u.config.RecoveryTimeout) * time.Millisecond)
+				}
 				state.mu.Unlock()
 			}
 
@@ -717,7 +760,7 @@ func (u *upstreamService) querySingleProfile(ctx context.Context, upstream *Upst
 	return resp, nil
 }
 
-func singleProfileResult(result *AggregatedResult) (*dto.CompleteProfileResponse, error) {
+func singleProfileResult(result *AggregatedResult, operation string) (*dto.CompleteProfileResponse, error) {
 	if result.IsSuccess {
 		return result.PrimaryResult.profile, nil
 	}
@@ -725,7 +768,7 @@ func singleProfileResult(result *AggregatedResult) (*dto.CompleteProfileResponse
 		return nil, result.Error
 	}
 	for _, resp := range result.AllResults {
-		if resp.StatusCode != http.StatusNoContent {
+		if resp.transportFailure || !isLookupMissStatus(operation, resp.StatusCode) {
 			return nil, result.Error
 		}
 	}
@@ -745,7 +788,7 @@ func (u *upstreamService) LookupProfile(ctx context.Context, profileID string, u
 		Timestamp:   time.Now(),
 		Operation:   OpLookupProfile,
 		AggStrategy: RaceToSuccess,
-		Deadline:    time.Now().Add(30 * time.Second),
+		Deadline:    u.requestDeadline(),
 	}
 
 	// Send concurrent requests
@@ -770,7 +813,7 @@ func (u *upstreamService) LookupProfile(ctx context.Context, profileID string, u
 	// Log the request
 	u.logRequest(req, result)
 
-	return singleProfileResult(result)
+	return singleProfileResult(result, req.Operation)
 }
 
 // LookupBulkProfiles queries multiple player profiles by username
@@ -786,7 +829,7 @@ func (u *upstreamService) LookupBulkProfiles(ctx context.Context, usernames []st
 		Timestamp:   time.Now(),
 		Operation:   OpLookupBulk,
 		AggStrategy: WaitAll, // Wait for all upstreams to ensure we get all possible results
-		Deadline:    time.Now().Add(30 * time.Second),
+		Deadline:    u.requestDeadline(),
 	}
 
 	// Prepare request body
@@ -860,7 +903,7 @@ func (u *upstreamService) HasJoined(ctx context.Context, username, serverId stri
 		Timestamp:   time.Now(),
 		Operation:   OpHasJoined,
 		AggStrategy: RaceToSuccess,
-		Deadline:    time.Now().Add(30 * time.Second),
+		Deadline:    u.requestDeadline(),
 	}
 
 	// Send concurrent requests
@@ -884,7 +927,7 @@ func (u *upstreamService) HasJoined(ctx context.Context, username, serverId stri
 	// Log the request
 	u.logRequest(req, result)
 
-	return singleProfileResult(result)
+	return singleProfileResult(result, req.Operation)
 }
 
 // GetPublicKeys retrieves the public keys from upstream
@@ -900,7 +943,7 @@ func (u *upstreamService) GetPublicKeys(ctx context.Context) (*dto.PublicKeysRes
 		Timestamp:   time.Now(),
 		Operation:   OpGetPublicKeys,
 		AggStrategy: WaitAll, // Wait for all upstreams to collect all public keys
-		Deadline:    time.Now().Add(30 * time.Second),
+		Deadline:    u.requestDeadline(),
 	}
 
 	// Send concurrent requests
@@ -981,7 +1024,7 @@ func (u *upstreamService) LookupByName(ctx context.Context, username string) (*d
 		Timestamp:   time.Now(),
 		Operation:   OpLookupByName,
 		AggStrategy: RaceToSuccess,
-		Deadline:    time.Now().Add(30 * time.Second),
+		Deadline:    u.requestDeadline(),
 	}
 
 	// Send concurrent requests
@@ -996,7 +1039,7 @@ func (u *upstreamService) LookupByName(ctx context.Context, username string) (*d
 	// Log the request
 	u.logRequest(req, result)
 
-	return singleProfileResult(result)
+	return singleProfileResult(result, req.Operation)
 }
 
 // LookupByUUID queries a single player profile by UUID
@@ -1012,7 +1055,7 @@ func (u *upstreamService) LookupByUUID(ctx context.Context, uuid string) (*dto.U
 		Timestamp:   time.Now(),
 		Operation:   OpLookupByUUID,
 		AggStrategy: RaceToSuccess,
-		Deadline:    time.Now().Add(30 * time.Second),
+		Deadline:    u.requestDeadline(),
 	}
 
 	// Send concurrent requests
@@ -1027,7 +1070,7 @@ func (u *upstreamService) LookupByUUID(ctx context.Context, uuid string) (*dto.U
 	// Log the request
 	u.logRequest(req, result)
 
-	return singleProfileResult(result)
+	return singleProfileResult(result, req.Operation)
 }
 
 // redactProxyForLog returns a proxy URL with userinfo stripped, suitable for logs.

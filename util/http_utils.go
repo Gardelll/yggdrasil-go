@@ -39,10 +39,12 @@ var blockedCIDRs = func() []*net.IPNet {
 	cidrs := []string{
 		"127.0.0.0/8",
 		"10.0.0.0/8",
+		"100.64.0.0/10",
 		"172.16.0.0/12",
 		"192.168.0.0/16",
 		"169.254.0.0/16",
 		"0.0.0.0/8",
+		"240.0.0.0/4",
 		"::1/128",
 		"fc00::/7",
 		"fe80::/10",
@@ -104,7 +106,7 @@ func defaultIsHostBlocked(host string) bool {
 
 func ipBlocked(ip net.IP) bool {
 	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsInterfaceLocalMulticast() || ip.IsUnspecified() {
+		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
 		return true
 	}
 	for _, n := range blockedCIDRs {
@@ -346,8 +348,10 @@ func DoHTTPRequestWithContext(ctx context.Context, client *http.Client, method, 
 	}
 	defer resp.Body.Close()
 
-	// Read response body
-	respBody, err := io.ReadAll(resp.Body)
+	// Read response body with an upper bound to guard against OOM from
+	// misbehaving upstreams or proxies.
+	const maxUpstreamResponseBytes = 10 << 20 // 10 MiB
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamResponseBytes+1))
 	if err != nil {
 		return &HTTPResponse{
 			StatusCode: resp.StatusCode,
@@ -355,6 +359,15 @@ func DoHTTPRequestWithContext(ctx context.Context, client *http.Client, method, 
 			IsSuccess:  false,
 			Error:      fmt.Errorf("failed to read response body: %w", err),
 		}, err
+	}
+	if len(respBody) > maxUpstreamResponseBytes {
+		sizeErr := fmt.Errorf("upstream response body exceeds %d bytes limit", maxUpstreamResponseBytes)
+		return &HTTPResponse{
+			StatusCode: resp.StatusCode,
+			Duration:   duration,
+			IsSuccess:  false,
+			Error:      sizeErr,
+		}, sizeErr
 	}
 
 	// Build response
@@ -398,8 +411,10 @@ func BuildUpstreamHTTPClient(proxyURL string, timeout time.Duration) (*http.Clie
 	switch u.Scheme {
 	case "http", "https":
 		transport.Proxy = http.ProxyURL(u)
-	case "socks5":
-		dialer, err := proxy.FromURL(u, proxy.Direct)
+	case "socks5", "socks5h":
+		socksURL := *u
+		socksURL.Scheme = "socks5"
+		dialer, err := proxy.FromURL(&socksURL, proxy.Direct)
 		if err != nil {
 			return nil, fmt.Errorf("build socks5 dialer: %w", err)
 		}
@@ -409,7 +424,7 @@ func BuildUpstreamHTTPClient(proxyURL string, timeout time.Duration) (*http.Clie
 		}
 		transport.DialContext = ctxDialer.DialContext
 	default:
-		return nil, fmt.Errorf("unsupported proxy scheme %q (supported: http, https, socks5)", u.Scheme)
+		return nil, fmt.Errorf("unsupported proxy scheme %q (supported: http, https, socks5, socks5h)", u.Scheme)
 	}
 
 	return &http.Client{Transport: transport, Timeout: timeout}, nil

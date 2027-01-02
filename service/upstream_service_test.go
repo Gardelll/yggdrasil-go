@@ -1114,3 +1114,126 @@ func TestRedactProxyForLog(t *testing.T) {
 		})
 	}
 }
+
+func TestLookupProfileTimeoutTripsBreaker(t *testing.T) {
+	var hits atomic.Int32
+	slow := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		<-r.Context().Done()
+	}))
+	defer slow.Close()
+
+	svc, err := NewUpstreamService(&util.UpstreamConfig{PoolSize: 2, RetryInterval: 100, RecoveryTimeout: 60000}, []*util.UpstreamServiceConfig{
+		{Id: "slow", ProfileURL: slow.URL + "/profile/{uuid}", Timeout: 150},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := svc.LookupProfile(context.Background(), "1234567890abcdef1234567890abcdef", false); err != ErrAllUpstreamsFailed {
+		t.Fatalf("first LookupProfile err = %v, want ErrAllUpstreamsFailed", err)
+	}
+	if info := svc.GetUpstreamStatus()["slow"]; info.Status != string(StatusUnavailable) || info.FailureCount != 1 {
+		t.Fatalf("slow status = %+v, want unavailable after timeout", info)
+	}
+	if _, err := svc.LookupProfile(context.Background(), "1234567890abcdef1234567890abcdef", false); err != ErrAllUpstreamsFailed {
+		t.Fatalf("second LookupProfile err = %v, want ErrAllUpstreamsFailed", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("slow upstream hit %d times, want 1 (breaker should stay open)", hits.Load())
+	}
+}
+
+func TestLookupByName404RecoversCircuitAndReturnsMiss(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case 2:
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			_, _ = fmt.Fprint(w, `{"id":"1234567890abcdef1234567890abcdef","name":"Alice"}`)
+		}
+	}))
+	defer server.Close()
+
+	svc, err := NewUpstreamService(&util.UpstreamConfig{PoolSize: 2, RetryInterval: 2, RecoveryTimeout: 60000}, []*util.UpstreamServiceConfig{
+		{Id: "mojang", LookupByNameURL: server.URL + "/name/{username}", Timeout: 2000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	if _, err := svc.LookupByName(ctx, "Missing"); err != ErrAllUpstreamsFailed {
+		t.Fatalf("initial call err = %v, want ErrAllUpstreamsFailed", err)
+	}
+	if profile, err := svc.LookupByName(ctx, "Missing"); profile != nil || err != nil {
+		t.Fatalf("404 probe returned (%+v, %v), want (nil, nil)", profile, err)
+	}
+	if info := svc.GetUpstreamStatus()["mojang"]; info.Status != string(StatusAvailable) || info.SuccessCount != 0 {
+		t.Fatalf("status after 404 = %+v, want available with 0 successes", info)
+	}
+	if profile, err := svc.LookupByName(ctx, "Alice"); err != nil || profile == nil || profile.Name != "Alice" {
+		t.Fatalf("subsequent call returned (%+v, %v), want Alice", profile, err)
+	}
+}
+
+func TestPostCooldownInvalidProbeReappliesCooldown(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			_, _ = fmt.Fprint(w, "<html>still broken</html>")
+		}
+	}))
+	defer server.Close()
+
+	svc, err := NewUpstreamService(&util.UpstreamConfig{PoolSize: 2, RetryInterval: 100, RecoveryTimeout: 60000}, []*util.UpstreamServiceConfig{
+		{Id: "provider", PublicKeysURL: server.URL, Timeout: 2000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	_, _, _ = svc.GetPublicKeys(ctx)
+	state := svc.(*upstreamService).upstreams["provider"]
+	state.mu.Lock()
+	state.sharedCircuit.retryAt = time.Now().Add(-time.Second)
+	state.mu.Unlock()
+
+	// Cooldown expired: probe runs, gets invalid JSON, and must push retryAt forward.
+	if _, _, err := svc.GetPublicKeys(ctx); err != ErrAllUpstreamsFailed {
+		t.Fatalf("probe err = %v, want ErrAllUpstreamsFailed", err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected 2 calls after cooldown probe, got %d", calls.Load())
+	}
+	// Immediate next call must NOT hit the upstream again.
+	if _, _, err := svc.GetPublicKeys(ctx); err != ErrAllUpstreamsFailed {
+		t.Fatalf("post-probe call err = %v, want ErrAllUpstreamsFailed", err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected breaker to stay in cooldown (2 calls), got %d", calls.Load())
+	}
+}
+
+func TestRequestDeadlineExceedsConfiguredUpstreamTimeout(t *testing.T) {
+	svc, err := NewUpstreamService(&util.UpstreamConfig{PoolSize: 2, RetryInterval: 100, RecoveryTimeout: 60000}, []*util.UpstreamServiceConfig{
+		{Id: "custom", ProfileURL: "https://example.test/{uuid}", Timeout: 30000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	impl := svc.(*upstreamService)
+	if impl.upstreams["custom"].client.Timeout != 0 {
+		t.Fatalf("expected per-upstream http.Client.Timeout == 0, got %v", impl.upstreams["custom"].client.Timeout)
+	}
+	if remaining := time.Until(impl.requestDeadline()); remaining < 34*time.Second {
+		t.Fatalf("requestDeadline remaining = %v, want >= 34s so 30s upstream timeout expires first", remaining)
+	}
+}

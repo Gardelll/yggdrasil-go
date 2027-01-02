@@ -187,13 +187,14 @@ func ReplaceURLPlaceholders(template string, params map[string]string) string {
 
 // supportedProxySchemes lists scheme values accepted by ValidateProxyURL.
 var supportedProxySchemes = map[string]struct{}{
-	"http":   {},
-	"https":  {},
-	"socks5": {},
+	"http":    {},
+	"https":   {},
+	"socks5":  {},
+	"socks5h": {},
 }
 
 // ValidateProxyURL validates a proxy URL string.
-// Accepts http://, https://, socks5:// with an optional userinfo and a non-empty host.
+// Accepts http://, https://, socks5://, socks5h:// with an optional userinfo and a non-empty host.
 // Returns an error for empty input — callers must handle the "no proxy" case before calling.
 func ValidateProxyURL(proxyURL string) error {
 	proxyURL = strings.TrimSpace(proxyURL)
@@ -205,10 +206,13 @@ func ValidateProxyURL(proxyURL string) error {
 		return err
 	}
 	if _, ok := supportedProxySchemes[u.Scheme]; !ok {
-		return fmt.Errorf("unsupported proxy scheme %q (supported: http, https, socks5)", u.Scheme)
+		return fmt.Errorf("unsupported proxy scheme %q (supported: http, https, socks5, socks5h)", u.Scheme)
 	}
-	if u.Host == "" {
+	if u.Hostname() == "" {
 		return errors.New("proxy URL missing host")
+	}
+	if (u.Scheme == "socks5" || u.Scheme == "socks5h") && u.Port() == "" {
+		return errors.New("socks5 proxy URL missing port")
 	}
 	return nil
 }

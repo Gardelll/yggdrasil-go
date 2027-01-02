@@ -109,6 +109,9 @@ func TestIsHostBlocked_LiteralIPs(t *testing.T) {
 		{"172.31.255.254", true},
 		{"192.168.1.1", true},
 		{"169.254.169.254", true}, // AWS metadata
+		{"100.100.100.200", true}, // CGNAT / Alibaba Cloud metadata
+		{"224.0.0.1", true},       // multicast
+		{"240.0.0.1", true},       // reserved
 		{"0.0.0.0", true},
 		{"::1", true},
 		{"fe80::1", true},

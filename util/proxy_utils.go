@@ -175,8 +175,10 @@ func BuildProxyDialContext(proxyURL string, tlsConfig *tls.Config) (DialContextF
 			return nil, err
 		}
 		switch u.Scheme {
-		case "socks5":
-			dialer, err := proxy.FromURL(u, proxy.Direct)
+		case "socks5", "socks5h":
+			socksURL := *u
+			socksURL.Scheme = "socks5"
+			dialer, err := proxy.FromURL(&socksURL, proxy.Direct)
 			if err != nil {
 				return nil, fmt.Errorf("build socks5 dialer: %w", err)
 			}
@@ -189,7 +191,7 @@ func BuildProxyDialContext(proxyURL string, tlsConfig *tls.Config) (DialContextF
 			connect := &connectDialer{proxyURL: u, dialer: &net.Dialer{Timeout: proxyDialTimeout}}
 			dial = connect.DialContext
 		default:
-			return nil, fmt.Errorf("unsupported proxy scheme %q (supported: http, https, socks5)", u.Scheme)
+			return nil, fmt.Errorf("unsupported proxy scheme %q (supported: http, https, socks5, socks5h)", u.Scheme)
 		}
 	}
 
@@ -307,6 +309,12 @@ func (d *connectDialer) DialContext(ctx context.Context, network, address string
 	_ = tunnel.SetDeadline(time.Time{})
 
 	handshakeMu.Lock()
+	if err := ctx.Err(); err != nil {
+		handshakeDone = true
+		handshakeMu.Unlock()
+		_ = tunnel.Close()
+		return nil, err
+	}
 	handshakeDone = true
 	handshakeMu.Unlock()
 
