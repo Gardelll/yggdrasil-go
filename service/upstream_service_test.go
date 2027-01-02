@@ -836,6 +836,75 @@ func TestLookupBulkProfilesSkipsEmptyEntries(t *testing.T) {
 	}
 }
 
+func TestLookupBulkProfilesValidatesResponsesBeforeCountingSuccess(t *testing.T) {
+	const profileID = "1234567890abcdef1234567890abcdef"
+	type response struct {
+		body  string
+		valid bool
+	}
+	malformed := response{body: "<html>Maintenance</html>"}
+	empty := response{body: "[]", valid: true}
+	matched := response{body: `[{"id":"` + profileID + `","name":"Alice"}]`, valid: true}
+	tests := []struct {
+		name      string
+		responses []response
+		wantError bool
+		wantMatch bool
+	}{
+		{name: "all malformed", responses: []response{malformed, malformed}, wantError: true},
+		{name: "null instead of array", responses: []response{{body: "null"}}, wantError: true},
+		{name: "object instead of array", responses: []response{{body: "{}"}}, wantError: true},
+		{name: "empty array", responses: []response{empty}},
+		{name: "some valid", responses: []response{malformed, matched}, wantMatch: true},
+		{name: "empty array with malformed response", responses: []response{malformed, empty}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var upstreams []*util.UpstreamServiceConfig
+			for i, resp := range tt.responses {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = fmt.Fprint(w, resp.body)
+				}))
+				t.Cleanup(server.Close)
+				upstreams = append(upstreams, &util.UpstreamServiceConfig{
+					Id: fmt.Sprintf("provider-%d", i), BulkLookupURL: server.URL, Timeout: 2000,
+				})
+			}
+			svc, err := NewUpstreamService(&util.UpstreamConfig{PoolSize: 2, RetryInterval: 100, RecoveryTimeout: 60000}, upstreams)
+			if err != nil {
+				t.Fatal(err)
+			}
+			profiles, err := svc.LookupBulkProfiles(context.Background(), []string{"Alice"})
+			switch {
+			case tt.wantError:
+				if err != ErrAllUpstreamsFailed || profiles != nil {
+					t.Errorf("bulk lookup returned (%+v, %v), want all upstreams failed", profiles, err)
+				}
+			case tt.wantMatch:
+				if err != nil || len(profiles) != 1 || profiles[0].Id != profileID || profiles[0].Name != "Alice" {
+					t.Errorf("bulk lookup returned (%+v, %v), want Alice", profiles, err)
+				}
+			default:
+				if err != nil || profiles == nil || len(profiles) != 0 {
+					t.Errorf("bulk lookup returned (%+v, %v), want a non-nil empty result", profiles, err)
+				}
+			}
+
+			statuses := svc.GetUpstreamStatus()
+			for i, resp := range tt.responses {
+				info := statuses[upstreams[i].Id]
+				wantSuccesses := int64(0)
+				if resp.valid {
+					wantSuccesses = 1
+				}
+				if info.TotalRequests != 1 || info.SuccessCount != wantSuccesses {
+					t.Errorf("unexpected upstream statistics for %q: %+v", resp.body, info)
+				}
+			}
+		})
+	}
+}
+
 // TestNewUpstreamService_NonPositiveConfigFallback verifies that NewUpstreamService
 // normalizes non-positive RetryInterval / PoolSize / RecoveryTimeout values to safe
 // defaults. Previously a misconfigured `retry_interval = 0` (e.g. via INI override)

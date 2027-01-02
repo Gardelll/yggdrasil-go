@@ -129,6 +129,7 @@ type UpstreamResponse struct {
 	ErrorMsg   string
 
 	profile          *dto.CompleteProfileResponse
+	bulkProfiles     []*dto.ProfileResponse
 	transportFailure bool
 }
 
@@ -526,6 +527,7 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 				upstreamResp.Body = resp.Body
 				upstreamResp.Error = resp.Error
 				upstreamResp.profile = resp.profile
+				upstreamResp.bulkProfiles = resp.bulkProfiles
 
 				if resp.IsSuccess {
 					// 成功路径不带 ErrorMsg：即便底层在 trailer / 部分响应里
@@ -787,8 +789,21 @@ func (u *upstreamService) LookupBulkProfiles(ctx context.Context, usernames []st
 
 	// Send concurrent requests
 	result := u.requestAllUpstreams(ctx, req, func(ctx context.Context, upstream *UpstreamServiceState) (*UpstreamResponse, error) {
-		// Use configured BulkLookupURL (no placeholders needed for bulk lookup)
-		return u.doHTTPRequestWithFullURL(ctx, upstream, "POST", upstream.BulkLookupURL, bodyBytes)
+		resp, err := u.doHTTPRequestWithFullURL(ctx, upstream, http.MethodPost, upstream.BulkLookupURL, bodyBytes)
+		if err != nil || !resp.IsSuccess {
+			return resp, err
+		}
+
+		var profiles []*dto.ProfileResponse
+		if err := json.Unmarshal(resp.Body, &profiles); err != nil {
+			resp.Error = fmt.Errorf("failed to parse bulk profiles: %w", err)
+		} else if profiles == nil {
+			resp.Error = fmt.Errorf("%w: expected an array of profiles", ErrInvalidResponse)
+		} else {
+			resp.bulkProfiles = profiles
+		}
+		resp.IsSuccess = resp.bulkProfiles != nil
+		return resp, nil
 	})
 
 	// Log the request
@@ -798,21 +813,14 @@ func (u *upstreamService) LookupBulkProfiles(ctx context.Context, usernames []st
 		return nil, result.Error
 	}
 
-	// Parse and merge results from all upstreams
+	// Merge profiles from successful upstreams, preferring the first occurrence.
 	profileMap := make(map[string]*dto.ProfileResponse)
 	for _, resp := range result.AllResults {
 		if !resp.IsSuccess {
 			continue
 		}
 
-		var profiles []*dto.ProfileResponse
-		if err := json.Unmarshal(resp.Body, &profiles); err != nil {
-			log.Printf("Warning: failed to parse bulk profiles from %s: %v", resp.UpstreamID, err)
-			continue
-		}
-
-		// Merge profiles (prefer first occurrence)
-		for _, profile := range profiles {
+		for _, profile := range resp.bulkProfiles {
 			if profile == nil || profile.Id == "" || profile.Name == "" {
 				continue
 			}
