@@ -62,8 +62,15 @@ const (
 )
 
 type upstreamCircuit struct {
-	lastErr error
-	retryAt time.Time
+	lastErr       error
+	retryAt       time.Time
+	queryCount    uint64
+	probeInFlight bool
+}
+
+type upstreamQuery struct {
+	state *UpstreamServiceState
+	probe bool
 }
 
 // UpstreamServiceState represents the runtime state of an upstream service
@@ -238,10 +245,6 @@ type upstreamService struct {
 	pool         *UpstreamServicePool
 	upstreams    map[string]*UpstreamServiceState
 	degradedMode bool // Degraded mode flag (no upstream services configured)
-
-	// Request counter for retry mechanism
-	requestCounter int64
-	counterMu      sync.Mutex
 }
 
 // NewUpstreamService creates a new upstream service instance
@@ -251,7 +254,7 @@ func NewUpstreamService(config *util.UpstreamConfig, upstreamConfigs []*util.Ups
 	}
 
 	// Normalize non-positive numeric fields to safe defaults. An INI override like
-	// `retry_interval = 0` otherwise crashes shouldRetryUnavailableUpstream with an
+	// `retry_interval = 0` otherwise crashes request admission with an
 	// integer divide-by-zero, and `pool_size = 0` makes semaphore.NewWeighted(0)
 	// block every Acquire forever (hanging all lookups).
 	if config.RetryInterval <= 0 {
@@ -393,46 +396,41 @@ func (u *upstreamService) markUpstreamAvailable(state *UpstreamServiceState, ope
 	circuit := state.circuit(operation)
 	if circuit.lastErr != nil {
 		log.Printf("Upstream %s recovered for %s", state.ID, operation)
-		*circuit = upstreamCircuit{}
+		circuit.lastErr = nil
+		circuit.retryAt = time.Time{}
 	}
 }
 
-// canQueryUpstream includes available upstreams and upstreams due for a retry.
-func (u *upstreamService) canQueryUpstream(state *UpstreamServiceState, operation string) bool {
-	state.mu.RLock()
-	retryAt := state.circuit(operation).retryAt
-	state.mu.RUnlock()
+// reserveUpstream admits normal queries and reserves a single probe for an open circuit.
+func (u *upstreamService) reserveUpstream(state *UpstreamServiceState, operation string) (upstreamQuery, bool) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
 
-	if retryAt.IsZero() || time.Now().After(retryAt) {
-		return true
+	circuit := state.circuit(operation)
+	circuit.queryCount++
+	if circuit.probeInFlight {
+		return upstreamQuery{}, false
 	}
-
-	// Check if retry interval (number of requests) has passed
-	u.counterMu.Lock()
-	shouldRetry := u.requestCounter%int64(u.config.RetryInterval) == 0
-	u.counterMu.Unlock()
-
-	return shouldRetry
+	if circuit.retryAt.IsZero() {
+		return upstreamQuery{state: state}, true
+	}
+	if time.Now().Before(circuit.retryAt) && circuit.queryCount%uint64(u.config.RetryInterval) != 0 {
+		return upstreamQuery{}, false
+	}
+	circuit.probeInFlight = true
+	return upstreamQuery{state: state, probe: true}, true
 }
 
-// incrementRequestCounter increments the global request counter
-func (u *upstreamService) incrementRequestCounter() {
-	u.counterMu.Lock()
-	u.requestCounter++
-	u.counterMu.Unlock()
-}
-
-// getAvailableUpstreams returns a list of available upstream services
-func (u *upstreamService) getAvailableUpstreams(operation string) []*UpstreamServiceState {
-	var available []*UpstreamServiceState
+func (u *upstreamService) reserveUpstreamQueries(operation string) []upstreamQuery {
+	var queries []upstreamQuery
 
 	for _, state := range u.upstreams {
-		if u.canQueryUpstream(state, operation) {
-			available = append(available, state)
+		if query, ok := u.reserveUpstream(state, operation); ok {
+			queries = append(queries, query)
 		}
 	}
 
-	return available
+	return queries
 }
 
 // generateRequestID generates a unique request ID for tracking
@@ -461,8 +459,8 @@ func (u *upstreamService) logRequest(req *UpstreamRequest, result *AggregatedRes
 func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *UpstreamRequest,
 	reqFunc func(*UpstreamServiceState) (*UpstreamResponse, error)) *AggregatedResult {
 
-	availableUpstreams := u.getAvailableUpstreams(req.Operation)
-	if len(availableUpstreams) == 0 {
+	queries := u.reserveUpstreamQueries(req.Operation)
+	if len(queries) == 0 {
 		return &AggregatedResult{
 			RequestID:    req.ID,
 			Strategy:     req.AggStrategy,
@@ -474,17 +472,18 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 	}
 
 	// Channel to collect responses
-	responsesChan := make(chan *UpstreamResponse, len(availableUpstreams))
+	responsesChan := make(chan *UpstreamResponse, len(queries))
 	ctx, cancel := context.WithDeadline(ctx, req.Deadline)
 	defer cancel()
 
 	// Launch goroutines for each upstream
 	var wg sync.WaitGroup
-	for _, upstream := range availableUpstreams {
+	for _, query := range queries {
 		wg.Add(1)
-		go func(state *UpstreamServiceState) {
+		go func(query upstreamQuery) {
 			defer wg.Done()
 
+			state := query.state
 			start := time.Now()
 			resp, err := reqFunc(state)
 
@@ -560,12 +559,18 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 				}
 			}
 
+			if query.probe {
+				state.mu.Lock()
+				state.circuit(req.Operation).probeInFlight = false
+				state.mu.Unlock()
+			}
+
 			select {
 			case responsesChan <- upstreamResp:
 			case <-ctx.Done():
 				// Context cancelled, don't send response
 			}
-		}(upstream)
+		}(query)
 	}
 
 	// Close channel after all goroutines complete
@@ -575,7 +580,7 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 	}()
 
 	// Collect responses based on strategy
-	return u.aggregateResponses(req, responsesChan, len(availableUpstreams))
+	return u.aggregateResponses(req, responsesChan, len(queries))
 }
 
 // aggregateResponses aggregates responses based on the strategy
@@ -686,8 +691,6 @@ func (u *upstreamService) LookupProfile(ctx context.Context, profileID string, u
 		return nil, nil
 	}
 
-	u.incrementRequestCounter()
-
 	req := &UpstreamRequest{
 		ID:          generateRequestID(),
 		Timestamp:   time.Now(),
@@ -752,8 +755,6 @@ func (u *upstreamService) LookupBulkProfiles(ctx context.Context, usernames []st
 		log.Printf("Degraded mode: skipping upstream bulk profile lookup")
 		return nil, nil
 	}
-
-	u.incrementRequestCounter()
 
 	req := &UpstreamRequest{
 		ID:          generateRequestID(),
@@ -825,8 +826,6 @@ func (u *upstreamService) HasJoined(ctx context.Context, username, serverId stri
 		log.Printf("Degraded mode: skipping upstream hasJoined verification for %s", username)
 		return nil, nil
 	}
-
-	u.incrementRequestCounter()
 
 	req := &UpstreamRequest{
 		ID:          generateRequestID(),
@@ -904,8 +903,6 @@ func (u *upstreamService) GetPublicKeys(ctx context.Context) (*dto.PublicKeysRes
 	if u.degradedMode {
 		return nil, false, errors.New("public keys service unavailable: no upstream services configured")
 	}
-
-	u.incrementRequestCounter()
 
 	req := &UpstreamRequest{
 		ID:          generateRequestID(),
@@ -1000,8 +997,6 @@ func (u *upstreamService) LookupByName(ctx context.Context, username string) (*d
 		return nil, nil
 	}
 
-	u.incrementRequestCounter()
-
 	req := &UpstreamRequest{
 		ID:          generateRequestID(),
 		Timestamp:   time.Now(),
@@ -1060,8 +1055,6 @@ func (u *upstreamService) LookupByUUID(ctx context.Context, uuid string) (*dto.U
 		log.Printf("Degraded mode: skipping upstream profile lookup by UUID for %s", uuid)
 		return nil, nil
 	}
-
-	u.incrementRequestCounter()
 
 	req := &UpstreamRequest{
 		ID:          generateRequestID(),
