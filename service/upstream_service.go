@@ -455,9 +455,20 @@ func (u *upstreamService) logRequest(req *UpstreamRequest, result *AggregatedRes
 	}
 }
 
-// requestAllUpstreams sends concurrent requests to all available upstreams
+// requestAllUpstreams uses one deadline for acquiring a permit and querying upstreams.
 func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *UpstreamRequest,
-	reqFunc func(*UpstreamServiceState) (*UpstreamResponse, error)) *AggregatedResult {
+	reqFunc func(context.Context, *UpstreamServiceState) (*UpstreamResponse, error)) *AggregatedResult {
+
+	ctx, cancel := context.WithDeadline(ctx, req.Deadline)
+	if err := u.pool.Acquire(ctx); err != nil {
+		cancel()
+		return &AggregatedResult{RequestID: req.ID, Strategy: req.AggStrategy, Error: fmt.Errorf("failed to acquire pool permit: %w", err)}
+	}
+	defer u.pool.Release()
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return &AggregatedResult{RequestID: req.ID, Strategy: req.AggStrategy, Error: err}
+	}
 
 	queries := u.reserveUpstreamQueries(req.Operation)
 	if len(queries) == 0 {
@@ -473,8 +484,6 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 
 	// Channel to collect responses
 	responsesChan := make(chan *UpstreamResponse, len(queries))
-	ctx, cancel := context.WithDeadline(ctx, req.Deadline)
-	defer cancel()
 
 	// Launch goroutines for each upstream
 	var wg sync.WaitGroup
@@ -485,7 +494,7 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 
 			state := query.state
 			start := time.Now()
-			resp, err := reqFunc(state)
+			resp, err := reqFunc(ctx, state)
 
 			duration := time.Since(start)
 
@@ -552,8 +561,8 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 							failErr = fmt.Errorf("upstream HTTP %d", resp.StatusCode)
 						}
 						u.markUpstreamUnavailable(state, req.Operation, failErr)
-					} else if req.Operation == OpHasJoined && resp.StatusCode == http.StatusNoContent && resp.Error == nil {
-						// A session miss is still evidence that the endpoint recovered.
+					} else if req.Operation != OpGetPublicKeys && resp.StatusCode == http.StatusNoContent && resp.Error == nil {
+						// A lookup miss is still evidence that the endpoint recovered.
 						u.markUpstreamAvailable(state, req.Operation)
 					}
 				}
@@ -565,11 +574,7 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 				state.mu.Unlock()
 			}
 
-			select {
-			case responsesChan <- upstreamResp:
-			case <-ctx.Done():
-				// Context cancelled, don't send response
-			}
+			responsesChan <- upstreamResp
 		}(query)
 	}
 
@@ -580,7 +585,11 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 	}()
 
 	// Collect responses based on strategy
-	return u.aggregateResponses(req, responsesChan, len(queries))
+	result := u.aggregateResponses(req, responsesChan, len(queries))
+	if err := ctx.Err(); !result.IsSuccess && err != nil {
+		result.Error = err
+	}
+	return result
 }
 
 // aggregateResponses aggregates responses based on the strategy
@@ -699,14 +708,8 @@ func (u *upstreamService) LookupProfile(ctx context.Context, profileID string, u
 		Deadline:    time.Now().Add(30 * time.Second),
 	}
 
-	// Acquire pool permit
-	if err := u.pool.Acquire(ctx); err != nil {
-		return nil, fmt.Errorf("failed to acquire pool permit: %w", err)
-	}
-	defer u.pool.Release()
-
 	// Send concurrent requests
-	result := u.requestAllUpstreams(ctx, req, func(upstream *UpstreamServiceState) (*UpstreamResponse, error) {
+	result := u.requestAllUpstreams(ctx, req, func(ctx context.Context, upstream *UpstreamServiceState) (*UpstreamResponse, error) {
 		// Use configured ProfileURL with placeholder replacement
 		actualURL := util.ReplaceURLPlaceholders(upstream.ProfileURL, map[string]string{
 			"uuid": profileID,
@@ -764,12 +767,6 @@ func (u *upstreamService) LookupBulkProfiles(ctx context.Context, usernames []st
 		Deadline:    time.Now().Add(30 * time.Second),
 	}
 
-	// Acquire pool permit
-	if err := u.pool.Acquire(ctx); err != nil {
-		return nil, fmt.Errorf("failed to acquire pool permit: %w", err)
-	}
-	defer u.pool.Release()
-
 	// Prepare request body
 	bodyBytes, err := json.Marshal(usernames)
 	if err != nil {
@@ -777,7 +774,7 @@ func (u *upstreamService) LookupBulkProfiles(ctx context.Context, usernames []st
 	}
 
 	// Send concurrent requests
-	result := u.requestAllUpstreams(ctx, req, func(upstream *UpstreamServiceState) (*UpstreamResponse, error) {
+	result := u.requestAllUpstreams(ctx, req, func(ctx context.Context, upstream *UpstreamServiceState) (*UpstreamResponse, error) {
 		// Use configured BulkLookupURL (no placeholders needed for bulk lookup)
 		return u.doHTTPRequestWithFullURL(ctx, upstream, "POST", upstream.BulkLookupURL, bodyBytes)
 	})
@@ -835,14 +832,8 @@ func (u *upstreamService) HasJoined(ctx context.Context, username, serverId stri
 		Deadline:    time.Now().Add(30 * time.Second),
 	}
 
-	// Acquire pool permit
-	if err := u.pool.Acquire(ctx); err != nil {
-		return nil, fmt.Errorf("failed to acquire pool permit: %w", err)
-	}
-	defer u.pool.Release()
-
 	// Send concurrent requests
-	result := u.requestAllUpstreams(ctx, req, func(upstream *UpstreamServiceState) (*UpstreamResponse, error) {
+	result := u.requestAllUpstreams(ctx, req, func(ctx context.Context, upstream *UpstreamServiceState) (*UpstreamResponse, error) {
 		// Build full URL with query parameters, properly escaping each value
 		// to prevent parameter injection via crafted username/serverId/ip.
 		parsedURL, parseErr := url.Parse(upstream.HasJoinedURL)
@@ -912,16 +903,8 @@ func (u *upstreamService) GetPublicKeys(ctx context.Context) (*dto.PublicKeysRes
 		Deadline:    time.Now().Add(30 * time.Second),
 	}
 
-	// The operation deadline also bounds waiting for a pool permit.
-	ctx, cancel := context.WithDeadline(ctx, req.Deadline)
-	defer cancel()
-	if err := u.pool.Acquire(ctx); err != nil {
-		return nil, false, fmt.Errorf("failed to acquire pool permit: %w", err)
-	}
-	defer u.pool.Release()
-
 	// Send concurrent requests
-	result := u.requestAllUpstreams(ctx, req, func(upstream *UpstreamServiceState) (*UpstreamResponse, error) {
+	result := u.requestAllUpstreams(ctx, req, func(ctx context.Context, upstream *UpstreamServiceState) (*UpstreamResponse, error) {
 		// Use configured PublicKeysURL (no placeholders needed)
 		return u.doHTTPRequestWithFullURL(ctx, upstream, "GET", upstream.PublicKeysURL, nil)
 	})
@@ -1005,14 +988,8 @@ func (u *upstreamService) LookupByName(ctx context.Context, username string) (*d
 		Deadline:    time.Now().Add(30 * time.Second),
 	}
 
-	// Acquire pool permit
-	if err := u.pool.Acquire(ctx); err != nil {
-		return nil, fmt.Errorf("failed to acquire pool permit: %w", err)
-	}
-	defer u.pool.Release()
-
 	// Send concurrent requests
-	result := u.requestAllUpstreams(ctx, req, func(upstream *UpstreamServiceState) (*UpstreamResponse, error) {
+	result := u.requestAllUpstreams(ctx, req, func(ctx context.Context, upstream *UpstreamServiceState) (*UpstreamResponse, error) {
 		// Use configured LookupByNameURL with placeholder replacement
 		actualURL := util.ReplaceURLPlaceholders(upstream.LookupByNameURL, map[string]string{
 			"username": username,
@@ -1064,14 +1041,8 @@ func (u *upstreamService) LookupByUUID(ctx context.Context, uuid string) (*dto.U
 		Deadline:    time.Now().Add(30 * time.Second),
 	}
 
-	// Acquire pool permit
-	if err := u.pool.Acquire(ctx); err != nil {
-		return nil, fmt.Errorf("failed to acquire pool permit: %w", err)
-	}
-	defer u.pool.Release()
-
 	// Send concurrent requests
-	result := u.requestAllUpstreams(ctx, req, func(upstream *UpstreamServiceState) (*UpstreamResponse, error) {
+	result := u.requestAllUpstreams(ctx, req, func(ctx context.Context, upstream *UpstreamServiceState) (*UpstreamResponse, error) {
 		// Use configured LookupByUUIDURL with placeholder replacement
 		actualURL := util.ReplaceURLPlaceholders(upstream.LookupByUUIDURL, map[string]string{
 			"uuid": uuid,

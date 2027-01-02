@@ -19,6 +19,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -26,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"yggdrasil-go/dto"
 	"yggdrasil-go/util"
 )
 
@@ -304,6 +306,133 @@ func TestHasJoinedNoContentClosesCircuit(t *testing.T) {
 	profile, err := svc.HasJoined(ctx, "Alice", "test-server", nil)
 	if err != nil || profile == nil || profile.Name != "Alice" || calls.Load() != 3 {
 		t.Fatalf("lookup after recovery returned (%+v, %v), calls = %d, want a matching profile", profile, err, calls.Load())
+	}
+}
+
+func TestProfileLookupNoContentClosesCircuit(t *testing.T) {
+	const profileID = "1234567890abcdef1234567890abcdef"
+	ctx := context.Background()
+	tests := []struct {
+		name   string
+		lookup func(IUpstreamService) (*dto.UpstreamProfileResponse, error)
+	}{
+		{"profile", func(svc IUpstreamService) (*dto.UpstreamProfileResponse, error) {
+			return svc.LookupProfile(ctx, profileID, true)
+		}},
+		{"name", func(svc IUpstreamService) (*dto.UpstreamProfileResponse, error) {
+			return svc.LookupByName(ctx, "Alice")
+		}},
+		{"UUID", func(svc IUpstreamService) (*dto.UpstreamProfileResponse, error) {
+			return svc.LookupByUUID(ctx, profileID)
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				switch calls.Add(1) {
+				case 1:
+					w.WriteHeader(http.StatusServiceUnavailable)
+				case 2:
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					_, _ = fmt.Fprint(w, `{"id":"`+profileID+`","name":"Alice"}`)
+				}
+			}))
+			defer server.Close()
+
+			svc, err := NewUpstreamService(&util.UpstreamConfig{PoolSize: 2, RetryInterval: 2, RecoveryTimeout: 60000}, []*util.UpstreamServiceConfig{
+				{Id: "provider", ProfileURL: server.URL, LookupByNameURL: server.URL, LookupByUUIDURL: server.URL, Timeout: 2000},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tt.lookup(svc); err != ErrAllUpstreamsFailed {
+				t.Fatalf("initial lookup error = %v, want upstream failure", err)
+			}
+			if profile, err := tt.lookup(svc); profile != nil || err != nil {
+				t.Fatalf("recovery lookup returned (%+v, %v), want a profile miss", profile, err)
+			}
+			if info := svc.GetUpstreamStatus()["provider"]; info.Status != string(StatusAvailable) || info.SuccessCount != 0 {
+				t.Errorf("status after 204 = %+v, want available with no successful matches", info)
+			}
+			if profile, err := tt.lookup(svc); err != nil || profile == nil || profile.ID != profileID || calls.Load() != 3 {
+				t.Fatalf("lookup after recovery returned (%+v, %v), calls = %d, want a matching profile", profile, err, calls.Load())
+			}
+		})
+	}
+}
+
+func TestUpstreamBatchDeadlineBoundsPoolWait(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		budget time.Duration
+	}{
+		{"already expired", -time.Second},
+		{"expires while waiting", 50 * time.Millisecond},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			svc, err := NewUpstreamService(&util.UpstreamConfig{PoolSize: 1, RetryInterval: 100, RecoveryTimeout: 60000}, []*util.UpstreamServiceConfig{
+				{Id: "provider"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			impl := svc.(*upstreamService)
+			if err := impl.pool.Acquire(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			defer impl.pool.Release()
+
+			var callbacks atomic.Int32
+			done := make(chan *AggregatedResult, 1)
+			go func() {
+				req := &UpstreamRequest{Operation: OpHasJoined, AggStrategy: RaceToSuccess, Deadline: time.Now().Add(test.budget)}
+				done <- impl.requestAllUpstreams(context.Background(), req, func(context.Context, *UpstreamServiceState) (*UpstreamResponse, error) {
+					callbacks.Add(1)
+					return &UpstreamResponse{StatusCode: http.StatusNoContent}, nil
+				})
+			}()
+			select {
+			case result := <-done:
+				if !errors.Is(result.Error, context.DeadlineExceeded) || result.TotalUpstreams != 0 || callbacks.Load() != 0 {
+					t.Fatalf("expired batch returned %+v, callbacks = %d, want no upstream dispatch", result, callbacks.Load())
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("batch deadline did not stop waiting for a pool permit")
+			}
+		})
+	}
+}
+
+func TestUpstreamBatchDeadlineCancelsHTTP(t *testing.T) {
+	canceled := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+		canceled <- struct{}{}
+	}))
+	defer server.Close()
+	svc, err := NewUpstreamService(&util.UpstreamConfig{PoolSize: 1, RetryInterval: 100, RecoveryTimeout: 60000}, []*util.UpstreamServiceConfig{
+		{Id: "provider", HasJoinedURL: server.URL, Timeout: 3000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	impl := svc.(*upstreamService)
+	req := &UpstreamRequest{Operation: OpHasJoined, AggStrategy: RaceToSuccess, Deadline: time.Now().Add(250 * time.Millisecond)}
+	result := impl.requestAllUpstreams(context.Background(), req, func(ctx context.Context, state *UpstreamServiceState) (*UpstreamResponse, error) {
+		return impl.doHTTPRequestWithFullURL(ctx, state, http.MethodGet, state.HasJoinedURL, nil)
+	})
+	if !errors.Is(result.Error, context.DeadlineExceeded) {
+		t.Fatalf("batch error = %v, want deadline exceeded", result.Error)
+	}
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("batch deadline did not cancel the HTTP request at the upstream")
+	}
+	if info := svc.GetUpstreamStatus()["provider"]; info.FailureCount != 0 || info.Status != string(StatusAvailable) {
+		t.Fatalf("batch deadline changed upstream health: %+v", info)
 	}
 }
 
