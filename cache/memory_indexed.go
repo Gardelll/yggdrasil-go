@@ -16,11 +16,19 @@ type MemoryIndexedCache[V any] struct {
 
 // NewMemoryIndexedCache creates a new indexed in-memory LRU cache.
 func NewMemoryIndexedCache[V any](capacity int) *MemoryIndexedCache[V] {
-	c, _ := lru.New(capacity)
-	return &MemoryIndexedCache[V]{
-		cache: c,
+	m := &MemoryIndexedCache[V]{
 		index: make(map[string]map[string]struct{}),
 	}
+	// onEvicted is invoked synchronously under m.mu by Add/Remove; do not re-lock m.mu.
+	c, _ := lru.NewWithEvict(capacity, func(k, v interface{}) {
+		key, okKey := k.(string)
+		e, okVal := v.(*indexedEntry[V])
+		if okKey && okVal && e.indexKey != "" {
+			m.removeFromIndex(e.indexKey, key)
+		}
+	})
+	m.cache = c
+	return m
 }
 
 func (m *MemoryIndexedCache[V]) Get(key string) (V, bool) {

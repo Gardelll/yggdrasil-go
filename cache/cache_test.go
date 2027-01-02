@@ -198,3 +198,18 @@ func testIndexedCacheRemoveClearsIndex(t *testing.T, c IndexedCache[string], lab
 		t.Errorf("[%s] expected sibling key to survive (got %q ok=%v)", label, v, ok)
 	}
 }
+
+func TestMemoryIndexedCacheEvictionCleansIndex(t *testing.T) {
+	c := NewMemoryIndexedCache[string](2)
+	_ = c.SetWithIndex("k1", "v1", 0, "idx1")
+	_ = c.SetWithIndex("k2", "v2", 0, "idx1")
+	_ = c.SetWithIndex("k3", "v3", 0, "idx2") // evicts k1
+
+	if _, ok := c.Get("k1"); ok {
+		t.Fatal("expected k1 to be evicted")
+	}
+	keys := c.GetByIndex("idx1")
+	if len(keys) != 1 || keys[0] != "k2" {
+		t.Fatalf("expected idx1 to contain only [k2] after LRU eviction, got %v", keys)
+	}
+}

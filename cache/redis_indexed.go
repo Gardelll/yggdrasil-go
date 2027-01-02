@@ -63,7 +63,10 @@ func (r *redisRawIndexedCache) SetRawWithIndex(key string, data []byte, ttl time
 	// 成员移除，否则 GetByIndex(旧值) 会返回 ghost，RemoveByIndex(旧值) 还会
 	// 把 key 的数据删掉造成跨索引误删。MemoryIndexedCache 已经做了清理，
 	// 这里补齐 Redis 后端的等价行为。
-	prevIndex, _ := r.client.Get(ctx, r.metaKey(key)).Result()
+	prevIndex, err := r.client.Get(ctx, r.metaKey(key)).Result()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return fmt.Errorf("read previous cache index for entry: %w", err)
+	}
 	pipe := r.client.Pipeline()
 	if prevIndex != "" && prevIndex != indexKey {
 		pipe.SRem(ctx, r.idxKey(prevIndex), key)
@@ -80,7 +83,7 @@ func (r *redisRawIndexedCache) SetRawWithIndex(key string, data []byte, ttl time
 		// 从有索引退化到无索引时也要清掉 meta，否则后续 Remove 会按旧 index 操作。
 		pipe.Del(ctx, r.metaKey(key))
 	}
-	_, err := pipe.Exec(ctx)
+	_, err = pipe.Exec(ctx)
 	return err
 }
 
