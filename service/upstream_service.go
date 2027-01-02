@@ -128,7 +128,7 @@ type UpstreamResponse struct {
 	Error      error
 	ErrorMsg   string
 
-	joinedProfile    *dto.JoinedResponse
+	profile          *dto.CompleteProfileResponse
 	transportFailure bool
 }
 
@@ -525,7 +525,7 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 				upstreamResp.StatusCode = resp.StatusCode
 				upstreamResp.Body = resp.Body
 				upstreamResp.Error = resp.Error
-				upstreamResp.joinedProfile = resp.joinedProfile
+				upstreamResp.profile = resp.profile
 
 				if resp.IsSuccess {
 					// 成功路径不带 ErrorMsg：即便底层在 trailer / 部分响应里
@@ -692,6 +692,40 @@ func (u *upstreamService) doHTTPRequestWithFullURL(ctx context.Context, upstream
 	return upstreamResp, nil
 }
 
+func (u *upstreamService) querySingleProfile(ctx context.Context, upstream *UpstreamServiceState, fullURL string) (*UpstreamResponse, error) {
+	resp, err := u.doHTTPRequestWithFullURL(ctx, upstream, http.MethodGet, fullURL, nil)
+	if err != nil || !resp.IsSuccess {
+		return resp, err
+	}
+
+	// Only a usable profile can win a race between upstreams.
+	var profile dto.CompleteProfileResponse
+	if err := json.Unmarshal(resp.Body, &profile); err != nil {
+		resp.Error = fmt.Errorf("failed to parse profile response: %w", err)
+	} else if profile.ID == "" || profile.Name == "" {
+		resp.Error = fmt.Errorf("%w: profile is missing its ID or name", ErrInvalidResponse)
+	} else {
+		resp.profile = &profile
+	}
+	resp.IsSuccess = resp.profile != nil
+	return resp, nil
+}
+
+func singleProfileResult(result *AggregatedResult) (*dto.CompleteProfileResponse, error) {
+	if result.IsSuccess {
+		return result.PrimaryResult.profile, nil
+	}
+	if len(result.AllResults) == 0 {
+		return nil, result.Error
+	}
+	for _, resp := range result.AllResults {
+		if resp.StatusCode != http.StatusNoContent {
+			return nil, result.Error
+		}
+	}
+	return nil, nil
+}
+
 // LookupProfile queries a single player profile
 func (u *upstreamService) LookupProfile(ctx context.Context, profileID string, unsigned bool) (*dto.UpstreamProfileResponse, error) {
 	// Degraded mode check
@@ -720,35 +754,13 @@ func (u *upstreamService) LookupProfile(ctx context.Context, profileID string, u
 		} else {
 			actualURL = fmt.Sprintf("%s?unsigned=false", actualURL)
 		}
-		return u.doHTTPRequestWithFullURL(ctx, upstream, "GET", actualURL, nil)
+		return u.querySingleProfile(ctx, upstream, actualURL)
 	})
 
 	// Log the request
 	u.logRequest(req, result)
 
-	if !result.IsSuccess {
-		// Check if all upstreams returned 204 (not found)
-		// In this case, it's not an error, just means the profile doesn't exist
-		all204 := true
-		for _, resp := range result.AllResults {
-			if resp.StatusCode != http.StatusNoContent {
-				all204 = false
-				break
-			}
-		}
-		if all204 && len(result.AllResults) > 0 {
-			return nil, nil
-		}
-		return nil, result.Error
-	}
-
-	// Parse response
-	var profile dto.UpstreamProfileResponse
-	if err := json.Unmarshal(result.PrimaryResult.Body, &profile); err != nil {
-		return nil, fmt.Errorf("failed to parse profile response: %w", err)
-	}
-
-	return &profile, nil
+	return singleProfileResult(result)
 }
 
 // LookupBulkProfiles queries multiple player profiles by username
@@ -801,6 +813,9 @@ func (u *upstreamService) LookupBulkProfiles(ctx context.Context, usernames []st
 
 		// Merge profiles (prefer first occurrence)
 		for _, profile := range profiles {
+			if profile == nil || profile.Id == "" || profile.Name == "" {
+				continue
+			}
 			if _, exists := profileMap[profile.Id]; !exists {
 				profileMap[profile.Id] = profile
 			}
@@ -847,44 +862,13 @@ func (u *upstreamService) HasJoined(ctx context.Context, username, serverId stri
 			q.Set("ip", *ipAddress)
 		}
 		parsedURL.RawQuery = q.Encode()
-		resp, err := u.doHTTPRequestWithFullURL(ctx, upstream, "GET", parsedURL.String(), nil)
-		if err != nil || !resp.IsSuccess {
-			return resp, err
-		}
-
-		// A hasJoined response can win the race only if it contains a usable profile.
-		var profile dto.JoinedResponse
-		if err := json.Unmarshal(resp.Body, &profile); err != nil {
-			resp.Error = fmt.Errorf("failed to parse joined response: %w", err)
-		} else if profile.ID == "" || profile.Name == "" {
-			resp.Error = fmt.Errorf("%w: joined profile is missing its ID or name", ErrInvalidResponse)
-		} else {
-			resp.joinedProfile = &profile
-		}
-		resp.IsSuccess = resp.joinedProfile != nil
-		return resp, nil
+		return u.querySingleProfile(ctx, upstream, parsedURL.String())
 	})
 
 	// Log the request
 	u.logRequest(req, result)
 
-	if !result.IsSuccess {
-		// Check if all upstreams returned 204 (verification failed / not found)
-		// In this case, it's not an error, just means the session wasn't found
-		all204 := true
-		for _, resp := range result.AllResults {
-			if resp.StatusCode != http.StatusNoContent {
-				all204 = false
-				break
-			}
-		}
-		if all204 && len(result.AllResults) > 0 {
-			return nil, nil
-		}
-		return nil, result.Error
-	}
-
-	return result.PrimaryResult.joinedProfile, nil
+	return singleProfileResult(result)
 }
 
 // GetPublicKeys retrieves the public keys from upstream
@@ -994,35 +978,13 @@ func (u *upstreamService) LookupByName(ctx context.Context, username string) (*d
 		actualURL := util.ReplaceURLPlaceholders(upstream.LookupByNameURL, map[string]string{
 			"username": username,
 		})
-		return u.doHTTPRequestWithFullURL(ctx, upstream, "GET", actualURL, nil)
+		return u.querySingleProfile(ctx, upstream, actualURL)
 	})
 
 	// Log the request
 	u.logRequest(req, result)
 
-	if !result.IsSuccess {
-		// Check if all upstreams returned 204 (not found)
-		// In this case, it's not an error, just means the profile doesn't exist
-		all204 := true
-		for _, resp := range result.AllResults {
-			if resp.StatusCode != http.StatusNoContent {
-				all204 = false
-				break
-			}
-		}
-		if all204 && len(result.AllResults) > 0 {
-			return nil, nil
-		}
-		return nil, result.Error
-	}
-
-	// Parse response
-	var profile dto.UpstreamProfileResponse
-	if err := json.Unmarshal(result.PrimaryResult.Body, &profile); err != nil {
-		return nil, fmt.Errorf("failed to parse profile response: %w", err)
-	}
-
-	return &profile, nil
+	return singleProfileResult(result)
 }
 
 // LookupByUUID queries a single player profile by UUID
@@ -1047,35 +1009,13 @@ func (u *upstreamService) LookupByUUID(ctx context.Context, uuid string) (*dto.U
 		actualURL := util.ReplaceURLPlaceholders(upstream.LookupByUUIDURL, map[string]string{
 			"uuid": uuid,
 		})
-		return u.doHTTPRequestWithFullURL(ctx, upstream, "GET", actualURL, nil)
+		return u.querySingleProfile(ctx, upstream, actualURL)
 	})
 
 	// Log the request
 	u.logRequest(req, result)
 
-	if !result.IsSuccess {
-		// Check if all upstreams returned 204 (not found)
-		// In this case, it's not an error, just means the profile doesn't exist
-		all204 := true
-		for _, resp := range result.AllResults {
-			if resp.StatusCode != http.StatusNoContent {
-				all204 = false
-				break
-			}
-		}
-		if all204 && len(result.AllResults) > 0 {
-			return nil, nil
-		}
-		return nil, result.Error
-	}
-
-	// Parse response
-	var profile dto.UpstreamProfileResponse
-	if err := json.Unmarshal(result.PrimaryResult.Body, &profile); err != nil {
-		return nil, fmt.Errorf("failed to parse profile response: %w", err)
-	}
-
-	return &profile, nil
+	return singleProfileResult(result)
 }
 
 // redactProxyForLog returns a proxy URL with userinfo stripped, suitable for logs.

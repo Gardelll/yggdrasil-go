@@ -721,8 +721,34 @@ func TestHasJoined_EscapesQueryParams(t *testing.T) {
 	}
 }
 
-func TestHasJoinedIgnoresInvalidSuccessResponses(t *testing.T) {
+func TestSingleProfileIgnoresInvalidSuccessResponses(t *testing.T) {
 	const profileID = "1234567890abcdef1234567890abcdef"
+	lookups := []struct {
+		name string
+		run  func(context.Context, IUpstreamService) (*dto.CompleteProfileResponse, error)
+	}{
+		{"joined", func(ctx context.Context, svc IUpstreamService) (*dto.CompleteProfileResponse, error) {
+			return svc.HasJoined(ctx, "Alice", "test-server", nil)
+		}},
+		{"profile", func(ctx context.Context, svc IUpstreamService) (*dto.CompleteProfileResponse, error) {
+			return svc.LookupProfile(ctx, profileID, true)
+		}},
+		{"name", func(ctx context.Context, svc IUpstreamService) (*dto.CompleteProfileResponse, error) {
+			return svc.LookupByName(ctx, "Alice")
+		}},
+		{"UUID", func(ctx context.Context, svc IUpstreamService) (*dto.CompleteProfileResponse, error) {
+			return svc.LookupByUUID(ctx, profileID)
+		}},
+	}
+	for _, lookup := range lookups {
+		t.Run(lookup.name, func(t *testing.T) {
+			testInvalidProfileResponses(t, profileID, lookup.run)
+		})
+	}
+}
+
+func testInvalidProfileResponses(t *testing.T, profileID string, lookup func(context.Context, IUpstreamService) (*dto.CompleteProfileResponse, error)) {
+	t.Helper()
 	tests := []struct {
 		name string
 		body string
@@ -730,6 +756,7 @@ func TestHasJoinedIgnoresInvalidSuccessResponses(t *testing.T) {
 		{name: "malformed JSON", body: "<html>Maintenance</html>"},
 		{name: "missing ID", body: `{"name":"Alice"}`},
 		{name: "missing name", body: `{"id":"` + profileID + `"}`},
+		{name: "null profile", body: "null"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -748,8 +775,8 @@ func TestHasJoinedIgnoresInvalidSuccessResponses(t *testing.T) {
 			defer good.Close()
 
 			svc, err := NewUpstreamService(&util.UpstreamConfig{PoolSize: 2, RetryInterval: 100, RecoveryTimeout: 60000}, []*util.UpstreamServiceConfig{
-				{Id: "bad", HasJoinedURL: bad.URL, Timeout: 5000},
-				{Id: "good", HasJoinedURL: good.URL, Timeout: 5000},
+				{Id: "bad", HasJoinedURL: bad.URL, ProfileURL: bad.URL, LookupByNameURL: bad.URL, LookupByUUIDURL: bad.URL, Timeout: 5000},
+				{Id: "good", HasJoinedURL: good.URL, ProfileURL: good.URL, LookupByNameURL: good.URL, LookupByUUIDURL: good.URL, Timeout: 5000},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -759,9 +786,9 @@ func TestHasJoinedIgnoresInvalidSuccessResponses(t *testing.T) {
 			defer cancel()
 			result := make(chan error, 1)
 			go func() {
-				profile, err := svc.HasJoined(ctx, "Alice", "test-server", nil)
+				profile, err := lookup(ctx, svc)
 				if err == nil && (profile == nil || profile.ID != profileID || profile.Name != "Alice") {
-					err = fmt.Errorf("unexpected joined profile: %+v", profile)
+					err = fmt.Errorf("unexpected profile: %+v", profile)
 				}
 				result <- err
 			}()
@@ -787,6 +814,25 @@ func TestHasJoinedIgnoresInvalidSuccessResponses(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestLookupBulkProfilesSkipsEmptyEntries(t *testing.T) {
+	const profileID = "1234567890abcdef1234567890abcdef"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `[null, {}, {"id":"`+profileID+`"}, {"name":"Alice"}, {"id":"`+profileID+`","name":"Alice"}, {"id":"`+profileID+`","name":"Duplicate"}]`)
+	}))
+	defer server.Close()
+
+	svc, err := NewUpstreamService(&util.UpstreamConfig{PoolSize: 1, RetryInterval: 100, RecoveryTimeout: 60000}, []*util.UpstreamServiceConfig{
+		{Id: "provider", BulkLookupURL: server.URL, Timeout: 2000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	profiles, err := svc.LookupBulkProfiles(context.Background(), []string{"Alice"})
+	if err != nil || len(profiles) != 1 || profiles[0].Id != profileID || profiles[0].Name != "Alice" {
+		t.Fatalf("bulk lookup returned (%+v, %v), want the first valid profile", profiles, err)
 	}
 }
 
