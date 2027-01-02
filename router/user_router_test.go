@@ -155,6 +155,10 @@ func TestResolveTextureBaseURLFallback(t *testing.T) {
 	if got := resolveTextureBaseURL(c, ""); got != "https://auth.example.com:8080/textures" {
 		t.Errorf("forwarded-proto fallback: got %q", got)
 	}
+	c.Request.Header.Set("X-Forwarded-Proto", "javascript")
+	if got := resolveTextureBaseURL(c, ""); got != "http://auth.example.com:8080/textures" {
+		t.Errorf("invalid forwarded-proto should fall back to http: got %q", got)
+	}
 	c.Request.Header.Del("X-Forwarded-Proto")
 	c.Request.TLS = &tls.ConnectionState{}
 	if got := resolveTextureBaseURL(c, ""); got != "https://auth.example.com:8080/textures" {

@@ -566,6 +566,7 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 				upstreamResp.profile = resp.profile
 				upstreamResp.bulkProfiles = resp.bulkProfiles
 				upstreamResp.publicKeys = resp.publicKeys
+				upstreamResp.transportFailure = resp.transportFailure
 
 				if resp.IsSuccess {
 					// 成功路径不带 ErrorMsg：即便底层在 trailer / 部分响应里

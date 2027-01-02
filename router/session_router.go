@@ -66,7 +66,12 @@ func resolveTextureBaseURL(c *gin.Context, skinRootUrl string) string {
 	}
 	scheme := "http"
 	if proto := c.GetHeader("X-Forwarded-Proto"); proto != "" {
-		scheme = strings.TrimSpace(strings.Split(proto, ",")[0])
+		candidate := strings.ToLower(strings.TrimSpace(strings.Split(proto, ",")[0]))
+		if candidate == "http" || candidate == "https" {
+			scheme = candidate
+		} else if c.Request.TLS != nil {
+			scheme = "https"
+		}
 	} else if c.Request.TLS != nil {
 		scheme = "https"
 	}

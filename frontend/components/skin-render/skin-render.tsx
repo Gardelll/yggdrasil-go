@@ -30,31 +30,36 @@ function configurePixelTexture(texture: THREE.Texture) {
     texture.needsUpdate = true;
 }
 
+function useCleanupPreviousBlobTexture(url: string | undefined, texture: THREE.Texture | undefined) {
+    const prevRef = React.useRef<{ url: string; texture: THREE.Texture } | null>(null);
+    React.useEffect(() => {
+        const prev = prevRef.current;
+        if (prev && prev.url !== url) {
+            useLoader.clear(THREE.TextureLoader, prev.url);
+            prev.texture.dispose();
+            prevRef.current = null;
+        }
+        if (url && url.startsWith('blob:') && texture) {
+            prevRef.current = { url, texture };
+        }
+    }, [url, texture]);
+}
+
 function PlayerModel(props: { skinUrl: string, capeUrl?: string, slim?: boolean }) {
     const {skinUrl, capeUrl, slim} = props;
     const skinTexture: THREE.Texture = useLoader(THREE.TextureLoader, skinUrl);
     React.useEffect(() => {
         configurePixelTexture(skinTexture);
-        return () => {
-            if (skinUrl.startsWith('blob:')) {
-                useLoader.clear(THREE.TextureLoader, skinUrl);
-                skinTexture.dispose();
-            }
-        };
-    }, [skinTexture, skinUrl]);
+    }, [skinTexture]);
+    useCleanupPreviousBlobTexture(skinUrl, skinTexture);
     const version = (skinTexture.image as HTMLImageElement).height > 32 ? 1 : 0;
 
     const rawCapeTexture: THREE.Texture = useLoader(THREE.TextureLoader, capeUrl ?? skinUrl);
     const capeTexture = capeUrl ? rawCapeTexture : undefined;
     React.useEffect(() => {
         if (capeTexture) configurePixelTexture(capeTexture);
-        return () => {
-            if (capeUrl && capeUrl.startsWith('blob:') && capeTexture) {
-                useLoader.clear(THREE.TextureLoader, capeUrl);
-                capeTexture.dispose();
-            }
-        };
-    }, [capeTexture, capeUrl]);
+    }, [capeTexture]);
+    useCleanupPreviousBlobTexture(capeUrl, capeTexture);
 
     const playerModel = React.useMemo(
         () => createPlayerModel(skinTexture, capeTexture, version, slim),
