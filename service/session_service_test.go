@@ -171,3 +171,27 @@ func TestHasJoinedRejectsExpiredJoinWhenCleanupFails(t *testing.T) {
 		t.Fatalf("expired join returned (%+v, %v), want no content", response, err)
 	}
 }
+
+func TestHasJoinedWrapsUpstreamErrorAsServiceUnavailable(t *testing.T) {
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer failing.Close()
+
+	upstream, err := NewUpstreamService(&util.UpstreamConfig{PoolSize: 2, RetryInterval: 100, RecoveryTimeout: 60000}, []*util.UpstreamServiceConfig{
+		{Id: "bad", HasJoinedURL: failing.URL, Timeout: 2000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewSessionService(
+		cache.NewMemoryCache[*model.AuthenticationSession](16),
+		NewTokenService(cache.NewMemoryIndexedCache[*model.Token](16)),
+		upstream,
+	)
+	resp, err := svc.HasJoinedServer(context.Background(), "srv-1", "Alice", "", "https://example.test")
+	var apiErr util.YggdrasilError
+	if resp != nil || !errors.As(err, &apiErr) || apiErr.Status != http.StatusServiceUnavailable {
+		t.Fatalf("HasJoinedServer returned (%+v, %v), want 503 YggdrasilError", resp, err)
+	}
+}

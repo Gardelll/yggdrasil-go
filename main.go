@@ -109,7 +109,7 @@ func main() {
 	}
 	dbCfg := util.DbCfg{
 		DatabaseDriver: "sqlite",
-		DatabaseDsn:    "file:sqlite.db?cache=shared",
+		DatabaseDsn:    "file:sqlite.db?_journal_mode=WAL&_busy_timeout=5000",
 	}
 	err = cfg.Section("database").MapTo(&dbCfg)
 	if err != nil {
@@ -141,6 +141,9 @@ func main() {
 		ResetPasswordTemplate: "请访问下面的链接进行密码重置: <pre>" + meta.SkinRootUrl + "/profile/resetPassword#passwordResetToken={{.AccessToken}}</pre>",
 	}
 	err = cfg.Section("smtp").MapTo(&smtpCfg)
+	if err != nil {
+		log.Fatal("无法读取 SMTP 配置文件", err)
+	}
 
 	// Default upstream configuration (Mojang official)
 	upstreamCfg := util.UpstreamConfig{
@@ -150,7 +153,9 @@ func main() {
 	}
 	upstreamSection, err := cfg.GetSection("upstream")
 	if upstreamSection != nil {
-		err = upstreamSection.MapTo(&upstreamCfg)
+		if err = upstreamSection.MapTo(&upstreamCfg); err != nil {
+			log.Fatal("无法读取上游配置文件", err)
+		}
 	}
 
 	_, err = os.Stat(configFilePath)
@@ -224,6 +229,7 @@ func main() {
 	if err != nil {
 		log.Fatal("无法连接数据库", err)
 	}
+	configureDatabasePool(db)
 	err = db.AutoMigrate(&model.User{}, &model.Texture{})
 	if err != nil {
 		log.Fatal("无法导入数据库", err)
@@ -351,6 +357,19 @@ func main() {
 		log.Fatal("强制关闭:", err)
 	}
 	log.Println("退出")
+}
+
+func configureDatabasePool(db *gorm.DB) {
+	if db.Dialector.Name() != "sqlite" {
+		return
+	}
+	// SQLite 写锁是库级的；结合 withLockedSessionUser 的写事务锁，
+	// 即使旧配置仍使用 cache=shared，限制单连接并启用 busy_timeout 也能避免
+	// 并发登录/刷新/重置密码时立即报 SQLITE_LOCKED (503)。
+	if sqlDB, err := db.DB(); err == nil {
+		sqlDB.SetMaxOpenConns(1)
+	}
+	_ = db.Exec("PRAGMA busy_timeout = 5000").Error
 }
 
 // checkRsaKeyFile 确保 RSA 私钥/公钥文件存在并加载到 util.PrivateKey。

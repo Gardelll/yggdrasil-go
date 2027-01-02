@@ -99,6 +99,12 @@ func NewUserService(tokenService TokenService, regTokenService RegTokenService, 
 var emailPattern = regexp.MustCompile(`^[\w+-]+(\.[\w+-]+)*@([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$`)
 
 func (u *userServiceImpl) Register(ctx context.Context, username, password, profileName, ip string) (*model.UserResponse, error) {
+	if !emailPattern.MatchString(username) || len(password) < 6 || isInvalidProfileName(profileName) {
+		return nil, util.NewIllegalArgumentError("bad format(valid email, password longer than 5, profileName longer than 1)")
+	}
+	if len(password) > 72 { // bcrypt's maximum input length is in bytes.
+		return nil, util.NewIllegalArgumentError("bad format(password too long)")
+	}
 	var count int64
 	if err := u.db.Table("users").Where("email = ?", username).Count(&count).Error; err != nil {
 		return nil, err
@@ -113,9 +119,6 @@ func (u *userServiceImpl) Register(ctx context.Context, username, password, prof
 		return nil, util.NewForbiddenOperationError("profileName exist")
 	} else if _, err := u.mojangUsernameToUUID(ctx, profileName); err == nil {
 		return nil, util.NewForbiddenOperationError("profileName duplicate")
-	}
-	if !emailPattern.MatchString(username) || len(password) < 6 || isInvalidProfileName(profileName) {
-		return nil, util.NewIllegalArgumentError("bad format(valid email, password longer than 5, profileName longer than 1)")
 	}
 	hashedPass, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
@@ -268,9 +271,11 @@ func (u *userServiceImpl) ChangeProfile(ctx context.Context, accessToken string,
 	if !ok {
 		return util.NewForbiddenOperationError(util.MessageInvalidToken)
 	}
+	if isInvalidProfileName(changeTo) {
+		return util.NewForbiddenOperationError("bad format(profileName longer than 1)")
+	}
 	user := model.User{}
-	profile := token.SelectedProfile
-	err := u.db.First(&user, profile.Id).Error
+	err := u.db.First(&user, token.SelectedProfile.Id).Error
 	if err != nil {
 		return util.NewForbiddenOperationError("User not found")
 	}
@@ -283,15 +288,15 @@ func (u *userServiceImpl) ChangeProfile(ctx context.Context, accessToken string,
 	} else if _, err := u.mojangUsernameToUUID(ctx, changeTo); err == nil {
 		return util.NewForbiddenOperationError("profileName duplicate")
 	}
-	if isInvalidProfileName(changeTo) {
-		return util.NewForbiddenOperationError("bad format(profileName longer than 1)")
-	}
 
 	if err = u.db.Model(&user).Update("profile_name", changeTo).Error; err != nil {
 		return err
 	}
-	profile.Name = changeTo
-	u.tokenService.UpdateProfile(user.ID, &profile)
+	user.ProfileName = changeTo
+	freshProfile, err := user.Profile()
+	if err == nil {
+		u.tokenService.UpdateProfile(user.ID, freshProfile)
+	}
 	return nil
 }
 
@@ -492,7 +497,7 @@ func (u *userServiceImpl) QueryProfile(ctx context.Context, profileId uuid.UUID,
 		if u.upstreamService != nil {
 			upstreamProfile, err := u.upstreamService.LookupProfile(ctx, util.UnsignedString(profileId), unsigned)
 			if err != nil {
-				return nil, err
+				return nil, sessionStorageError("Unable to query upstream profile. Try again.", err)
 			}
 			if upstreamProfile != nil {
 				// UpstreamProfileResponse is now an alias of CompleteProfileResponse
@@ -531,6 +536,12 @@ func (u *userServiceImpl) ProfileKey(accessToken string) (*ProfileKeyResponse, e
 }
 
 func (u *userServiceImpl) SendEmail(email string, tokenType RegTokenType, ip string) error {
+	if !u.regTokenService.IsSmtpEnabled() {
+		return util.NewForbiddenOperationError("邮件服务未启用，请联系管理员")
+	}
+	if ip == "" {
+		ip = "unknown"
+	}
 	if !u.allowEmail("ip:"+ip) || !u.allowEmail("email:"+email) {
 		return util.YggdrasilError{
 			Status:       http.StatusTooManyRequests,
@@ -549,19 +560,23 @@ func (u *userServiceImpl) SendEmail(email string, tokenType RegTokenType, ip str
 }
 
 func (u *userServiceImpl) VerifyEmail(accessToken string) error {
-	email, err := u.regTokenService.VerifyToken(accessToken, RegisterToken)
+	token, err := u.regTokenService.CheckToken(accessToken, RegisterToken)
 	if err != nil {
 		return err
 	}
 
 	user := model.User{}
-	err = u.db.Where("email = ?", email).First(&user).Error
+	err = u.db.Where("email = ?", token.Email).First(&user).Error
 	if err != nil {
 		return util.NewIllegalArgumentError("user not found")
 	}
 
 	user.EmailVerified = true
-	return u.db.Model(&user).Update("email_verified", user.EmailVerified).Error
+	if err := u.db.Model(&user).Update("email_verified", user.EmailVerified).Error; err != nil {
+		return err
+	}
+	_, _ = u.regTokenService.VerifyToken(accessToken, RegisterToken)
+	return nil
 }
 
 func (u *userServiceImpl) ResetPassword(email string, password string, accessToken string) error {

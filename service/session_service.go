@@ -78,7 +78,7 @@ func (s *sessionStore) HasJoinedServer(ctx context.Context, serverId string, use
 			}
 			joinedResp, err := s.upstreamService.HasJoined(ctx, username, serverId, ipPtr)
 			if err != nil {
-				return nil, err
+				return nil, sessionStorageError("Unable to verify upstream session. Try again.", err)
 			}
 			if joinedResp != nil {
 				// JoinedResponse is now an alias of CompleteProfileResponse

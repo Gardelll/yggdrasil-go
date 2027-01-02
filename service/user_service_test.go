@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1221,5 +1222,131 @@ func TestAllowSharesOneLimiterOnColdKey(t *testing.T) {
 
 	if got := atomic.LoadInt32(&allowed); got > burst {
 		t.Errorf("allow() admitted %d of %d concurrent requests, want at most burst=%d", got, goroutines, burst)
+	}
+}
+
+func TestRegisterValidatesFormatBeforeUpstreamAndRejectsLongPassword(t *testing.T) {
+	var upstreamHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	upstream, err := NewUpstreamService(&util.UpstreamConfig{PoolSize: 2, RetryInterval: 100, RecoveryTimeout: 60000}, []*util.UpstreamServiceConfig{
+		{Id: "mojang", LookupByNameURL: srv.URL + "/{username}", Timeout: 2000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := newLoginTestService(t).(*userServiceImpl)
+	u.upstreamService = upstream
+
+	// Invalid email must fail before hitting upstream.
+	if _, err := u.Register(context.Background(), "not-an-email", "password123", "ValidName", "192.0.2.1"); err == nil {
+		t.Fatal("expected invalid email to be rejected")
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("expected 0 upstream calls for invalid format, got %d", upstreamHits.Load())
+	}
+
+	// Password longer than 72 bytes must return IllegalArgumentException (400) before hitting upstream.
+	var apiErr util.YggdrasilError
+	if _, err := u.Register(context.Background(), "valid@example.com", strings.Repeat("a", 73), "ValidName", "192.0.2.1"); !errors.As(err, &apiErr) || apiErr.Status != http.StatusBadRequest {
+		t.Fatalf("long password returned %v, want 400 IllegalArgumentException", err)
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("expected 0 upstream calls for >72 byte password, got %d", upstreamHits.Load())
+	}
+}
+
+func TestSendEmailDisabledWhenSMTPOff(t *testing.T) {
+	u := newLoginTestService(t).(*userServiceImpl)
+	if _, err := u.Register(context.Background(), "nosmtp@example.com", "password123", "NoSmtpUser", "192.0.2.1"); err != nil {
+		t.Fatal(err)
+	}
+	var apiErr util.YggdrasilError
+	if err := u.SendEmail("nosmtp@example.com", ResetPasswordToken, "192.0.2.1"); !errors.As(err, &apiErr) || apiErr.Status != http.StatusForbidden {
+		t.Fatalf("SendEmail with SMTP disabled returned %v, want 403 ForbiddenOperationError", err)
+	}
+}
+
+func TestVerifyEmailPreservesTokenUntilDBUpdateSucceeds(t *testing.T) {
+	u := newLoginTestService(t).(*userServiceImpl)
+	regCache := cache.NewMemoryCache[model.RegToken](16)
+	u.regTokenService = NewRegTokenService(regCache, &SmtpConfig{Enabled: true})
+
+	tok := model.NewRegToken("verify@example.com")
+	tok.Type = uint(RegisterToken)
+	if err := regCache.Set(tok.AccessToken, tok, regTokenTTL); err != nil {
+		t.Fatal(err)
+	}
+
+	// User does not exist yet -> VerifyEmail fails, token must NOT be consumed yet.
+	if err := u.VerifyEmail(tok.AccessToken); err == nil {
+		t.Fatal("expected VerifyEmail to fail when user does not exist")
+	}
+	if _, ok := regCache.Get(tok.AccessToken); !ok {
+		t.Fatal("token was consumed before DB update succeeded")
+	}
+
+	// Create user, retry VerifyEmail -> succeeds and consumes token.
+	user := model.User{ID: uuid.New(), Email: "verify@example.com", ProfileName: "VerifyUser", EmailVerified: false}
+	if err := u.db.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := u.VerifyEmail(tok.AccessToken); err != nil {
+		t.Fatalf("VerifyEmail failed after user created: %v", err)
+	}
+	if _, ok := regCache.Get(tok.AccessToken); ok {
+		t.Fatal("token should be consumed after VerifyEmail succeeds")
+	}
+}
+
+func TestChangeProfilePreservesLatestTexturesInTokenCache(t *testing.T) {
+	u := newLoginTestService(t).(*userServiceImpl)
+	if _, err := u.Register(context.Background(), "rename@example.com", "password123", "OldNick", "192.0.2.1"); err != nil {
+		t.Fatal(err)
+	}
+	loginResp, err := u.Login("rename@example.com", "password123", nil, false, "192.0.2.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a skin being written to DB without updating the old token snapshot.
+	if err := u.db.Model(&model.User{}).Where("email = ?", "rename@example.com").
+		Update("serialized_textures", `{"SKIN":"abc123"}`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := u.ChangeProfile(context.Background(), loginResp.AccessToken, nil, "NewNick"); err != nil {
+		t.Fatalf("ChangeProfile failed: %v", err)
+	}
+	tok, ok := u.tokenService.GetToken(loginResp.AccessToken)
+	if !ok {
+		t.Fatal("expected token to remain in cache")
+	}
+	if tok.SelectedProfile.Name != "NewNick" || tok.SelectedProfile.Textures["SKIN"] != "abc123" {
+		t.Fatalf("expected updated name and preserved SKIN texture, got %+v", tok.SelectedProfile)
+	}
+}
+
+func TestQueryProfileWrapsUpstreamErrorAsServiceUnavailable(t *testing.T) {
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer failing.Close()
+
+	upstream, err := NewUpstreamService(&util.UpstreamConfig{PoolSize: 2, RetryInterval: 100, RecoveryTimeout: 60000}, []*util.UpstreamServiceConfig{
+		{Id: "bad", ProfileURL: failing.URL + "/{uuid}", Timeout: 2000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := newLoginTestService(t).(*userServiceImpl)
+	u.upstreamService = upstream
+
+	resp, err := u.QueryProfile(context.Background(), uuid.New(), true, "https://example.test/textures")
+	var apiErr util.YggdrasilError
+	if resp != nil || !errors.As(err, &apiErr) || apiErr.Status != http.StatusServiceUnavailable {
+		t.Fatalf("QueryProfile returned (%+v, %v), want 503 YggdrasilError", resp, err)
 	}
 }
