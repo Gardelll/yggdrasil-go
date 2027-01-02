@@ -103,7 +103,7 @@ func (u *userServiceImpl) Register(ctx context.Context, username, password, prof
 	if count > 0 {
 		return nil, util.NewForbiddenOperationError("email exist")
 	}
-	if err := u.db.Table("users").Where("profile_name = ?", profileName).Count(&count).Error; err != nil {
+	if err := u.db.Table("users").Where("LOWER(profile_name) = LOWER(?)", profileName).Count(&count).Error; err != nil {
 		return nil, err
 	}
 	if count > 0 {
@@ -219,13 +219,17 @@ func (u *userServiceImpl) ChangeProfile(ctx context.Context, accessToken string,
 		return util.NewForbiddenOperationError("User not found")
 	}
 	var count int64
-	if err := u.db.Table("users").Where("profile_name = ?", changeTo).Count(&count).Error; err != nil {
+	if err := u.db.Table("users").Where("LOWER(profile_name) = LOWER(?) AND id <> ?", changeTo, user.ID).Count(&count).Error; err != nil {
 		return err
 	}
-	if count > 0 {
+	if count > 0 || changeTo == user.ProfileName {
 		return util.NewForbiddenOperationError("profileName exist")
-	} else if _, err := u.mojangUsernameToUUID(ctx, changeTo); err == nil {
-		return util.NewForbiddenOperationError("profileName duplicate")
+	}
+	// 仅修改自己角色名的大小写时，无需再向上游查重
+	if !strings.EqualFold(changeTo, user.ProfileName) {
+		if _, err := u.mojangUsernameToUUID(ctx, changeTo); err == nil {
+			return util.NewForbiddenOperationError("profileName duplicate")
+		}
 	}
 	if isInvalidProfileName(changeTo) {
 		return util.NewForbiddenOperationError("bad format(profileName longer than 1)")
@@ -310,9 +314,19 @@ func (u *userServiceImpl) Signout(username string, password string) error {
 	return util.NewForbiddenOperationError(util.MessageInvalidCredentials)
 }
 
-func (u *userServiceImpl) UsernameToUUID(ctx context.Context, username string) (*model.ProfileResponse, error) {
+// findUserByProfileName 按角色名查找用户，不区分大小写。
+// 历史数据中可能存在仅大小写不同的角色名，因此优先精确匹配，否则取最早注册的用户。
+func (u *userServiceImpl) findUserByProfileName(name string) (model.User, error) {
 	user := model.User{}
-	if result := u.db.Where("profile_name = ?", username).First(&user); result.Error == nil {
+	err := u.db.Where("profile_name = ?", name).First(&user).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		err = u.db.Where("LOWER(profile_name) = LOWER(?)", name).Order("created_at").First(&user).Error
+	}
+	return user, err
+}
+
+func (u *userServiceImpl) UsernameToUUID(ctx context.Context, username string) (*model.ProfileResponse, error) {
+	if user, err := u.findUserByProfileName(username); err == nil {
 		return &model.ProfileResponse{
 			Name: user.ProfileName,
 			Id:   util.UnsignedString(user.ID),
@@ -345,7 +359,6 @@ func (u *userServiceImpl) UUIDToUUID(ctx context.Context, profileId uuid.UUID) (
 }
 
 func (u *userServiceImpl) QueryUUIDs(ctx context.Context, usernames []string) ([]model.ProfileResponse, error) {
-	var users []model.User
 	var names []string
 	if len(usernames) > 10 {
 		names = usernames[:10]
@@ -354,19 +367,17 @@ func (u *userServiceImpl) QueryUUIDs(ctx context.Context, usernames []string) ([
 	}
 	responses := make([]model.ProfileResponse, 0)
 	notFoundUsers := make([]string, 0)
-	foundUsernames := make(map[string]bool)
-	if err := u.db.Table("users").Where("profile_name in ?", names).Find(&users).Error; err == nil {
-		for _, user := range users {
+	foundUsers := make(map[uuid.UUID]bool)
+	for _, name := range names {
+		user, err := u.findUserByProfileName(name)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			notFoundUsers = append(notFoundUsers, name)
+		} else if err == nil && !foundUsers[user.ID] {
 			responses = append(responses, model.ProfileResponse{
 				Name: user.ProfileName,
 				Id:   util.UnsignedString(user.ID),
 			})
-			foundUsernames[user.ProfileName] = true
-		}
-		for _, name := range names {
-			if !foundUsernames[name] {
-				notFoundUsers = append(notFoundUsers, name)
-			}
+			foundUsers[user.ID] = true
 		}
 	}
 	if len(notFoundUsers) > 0 {
