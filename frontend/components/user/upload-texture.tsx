@@ -88,6 +88,7 @@ export default function UploadTextureForm(props: {
 
   const uploadTexture = (event: React.FormEvent) => {
     event.preventDefault()
+    if (submitting) return
     setSubmitting(true)
     const fileInput = fileInputElem.current
     const fileBlob = fileInput?.files?.length ? fileInput.files[0] : null
@@ -116,6 +117,7 @@ export default function UploadTextureForm(props: {
       }).then(async () => {
         toast.success('上传成功')
         setSkinData(await fetchSkinData(appData.uuid))
+        setTexturePreview(null)
       }).catch(e => {
         const response = e.response
         if (response && response.data) {
@@ -131,11 +133,13 @@ export default function UploadTextureForm(props: {
   }
 
   const deleteTexture = () => {
+    if (submitting) return
     setSubmitting(true)
     axios.delete(`/api/user/profile/${appData.uuid}/${type}`, {
       headers: { 'Authorization': 'Bearer ' + appData.accessToken },
     }).then(() => {
       toast.success('删除成功')
+      clearFileSelection()
       setSkinData(current => {
         if (!current) return current
         if (type === 'cape') {

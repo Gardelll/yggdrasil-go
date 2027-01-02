@@ -37,13 +37,23 @@ export default function ResetForm() {
   const { register, handleSubmit, formState: { errors } } = useForm<Inputs>()
   const [submitting, setSubmitting] = React.useState(false)
   const [countdown, setCountdown] = React.useState(0)
+  const [emailType, setEmailType] = React.useState<'resetPassword' | 'register'>('resetPassword')
   const timerRef = React.useRef<ReturnType<typeof setInterval>>(undefined)
 
   React.useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const type = new URLSearchParams(window.location.search).get('type')
+      if (type === 'register') {
+        setEmailType('register')
+      }
+    }
     return () => { clearInterval(timerRef.current) }
   }, [])
 
+  const isRegisterVerify = emailType === 'register'
+
   const onSubmit: SubmitHandler<Inputs> = data => {
+    if (submitting) return
     setSubmitting(true)
     setCountdown(60)
 
@@ -61,10 +71,10 @@ export default function ResetForm() {
 
     axios.post('/authserver/sendEmail', {
       email: data.username,
-      emailType: 'resetPassword',
+      emailType,
     })
       .then(() => {
-        toast.success('重置链接发送成功，请检查垃圾邮箱')
+        toast.success(isRegisterVerify ? '验证邮件发送成功，请检查垃圾邮箱' : '重置链接发送成功，请检查垃圾邮箱')
       })
       .catch(e => {
         const response = e.response
@@ -86,7 +96,7 @@ export default function ResetForm() {
 
   return (
       <div>
-        <h2 className="text-xl font-semibold mb-6">重置密码</h2>
+        <h2 className="text-xl font-semibold mb-6">{isRegisterVerify ? '重新发送验证邮件' : '重置密码'}</h2>
           <form autoComplete="off" onSubmit={handleSubmit(onSubmit)} className="space-y-4">
             <div className="space-y-1">
               <Label htmlFor="username-input">邮箱</Label>
@@ -104,7 +114,7 @@ export default function ResetForm() {
               <Button type="button" variant="outline" onClick={() => router.push('/register/')}>注册</Button>
               <Button type="submit" disabled={submitting}>
                 {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
-                {submitting ? `${countdown}` : '重置'}
+                {submitting ? `${countdown}` : (isRegisterVerify ? '发送' : '重置')}
               </Button>
             </div>
           </form>

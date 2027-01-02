@@ -84,4 +84,18 @@ test('clearing and switching textures restore saved previews without losing a ne
   await click('button[aria-label="清空选择"]')
   assert.equal(cape(), '/saved-cape.png')
   assert.equal(revoked.at(-1), 'blob:cape.png')
+
+  // Deleting a texture while a local preview file is selected must clear the
+  // stale preview overlay and revoke its object URL.
+  await click('input[value="skin"]')
+  await select('stale-skin.png')
+  assert.equal(skin(), 'blob:stale-skin.png')
+  t.mock.method(axios, 'delete', async () => ({ status: 204 }))
+  const deleteBtn = Array.from(window.document.querySelectorAll('button')).find(b => b.textContent.includes('删除材质'))
+  await act(async () => {
+    deleteBtn.click()
+    await Promise.resolve()
+  })
+  assert.ok(!skin().startsWith('blob:'), `expected preview blob to be cleared after delete, got ${skin()}`)
+  assert.equal(revoked.at(-1), 'blob:stale-skin.png')
 })

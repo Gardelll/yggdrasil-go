@@ -39,6 +39,7 @@ type Inputs = {
 //   - 失败 → 在表单上方挂一个常驻 banner，等用户下次提交才清掉（不依赖
 //     toast 的自动消失定时器）
 const SUCCESS_AUTO_REDIRECT_SECONDS = 5
+const RESET_REQUEST_TIMEOUT_MS = 15000
 
 type Status =
   | { kind: 'idle' }
@@ -51,6 +52,7 @@ function PasswordReset() {
   const { register, handleSubmit, formState: { errors } } = useForm<Inputs>()
   const [status, setStatus] = React.useState<Status>({ kind: 'idle' })
   const [countdown, setCountdown] = React.useState(SUCCESS_AUTO_REDIRECT_SECONDS)
+  const submittingRef = React.useRef(false)
 
   // Auto-redirect with visible countdown after successful reset.
   React.useEffect(() => {
@@ -66,25 +68,31 @@ function PasswordReset() {
   const onSubmit: SubmitHandler<Inputs> = data => {
     // 服务端 VerifyToken 一次消费即移除：用户在密码框按回车后再点提交，
     // 或者快速双击，都会让两次 POST 中第二次拿到 'invalid token'，并把
-    // 已经成功的状态翻成 error。按钮的 disabled 防不住键盘 Enter，必须
-    // 在入口拦截一次。
-    if (status.kind === 'submitting') return
-    setStatus({ kind: 'submitting' })
+    // 已经成功的状态翻成 error。使用 ref 同步拦截，避免同 tick 重入。
+    if (submittingRef.current || status.kind === 'submitting') return
     const hash = typeof window === 'undefined' ? '' : window.location.hash
-    if (!hash) {
+    const params = hash ? new URLSearchParams(hash.substring(1)) : null
+    const token = params?.get('passwordResetToken')?.trim()
+    if (!token) {
       setStatus({ kind: 'error', message: '链接失效，请重新打开邮件中的链接' })
       return
     }
-    const params = new URLSearchParams(hash.substring(1))
-    axios.post('/authserver/resetPassword', {
-      email: data.username,
-      password: data.password,
-      accessToken: params.get('passwordResetToken'),
-    })
+    submittingRef.current = true
+    setStatus({ kind: 'submitting' })
+    axios.post(
+      '/authserver/resetPassword',
+      {
+        email: data.username,
+        password: data.password,
+        accessToken: token,
+      },
+      { timeout: RESET_REQUEST_TIMEOUT_MS },
+    )
       .then(() => {
         setStatus({ kind: 'success' })
       })
       .catch(e => {
+        submittingRef.current = false
         const response = e.response
         let message: string
         if (response && response.status >= 400 && response.status < 500) {
@@ -153,8 +161,9 @@ function PasswordReset() {
                   type={showPassword ? 'text' : 'password'}
                   required
                   minLength={6}
+                  maxLength={72}
                   className={errors.password ? 'border-destructive pr-10' : 'pr-10'}
-                  {...register('password', { required: true, minLength: 6 })}
+                  {...register('password', { required: true, minLength: 6, maxLength: 72 })}
                 />
                 <Button
                   type="button"

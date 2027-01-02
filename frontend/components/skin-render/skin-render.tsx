@@ -35,14 +35,26 @@ function PlayerModel(props: { skinUrl: string, capeUrl?: string, slim?: boolean 
     const skinTexture: THREE.Texture = useLoader(THREE.TextureLoader, skinUrl);
     React.useEffect(() => {
         configurePixelTexture(skinTexture);
-    }, [skinTexture]);
+        return () => {
+            if (skinUrl.startsWith('blob:')) {
+                useLoader.clear(THREE.TextureLoader, skinUrl);
+                skinTexture.dispose();
+            }
+        };
+    }, [skinTexture, skinUrl]);
     const version = (skinTexture.image as HTMLImageElement).height > 32 ? 1 : 0;
 
     const rawCapeTexture: THREE.Texture = useLoader(THREE.TextureLoader, capeUrl ?? skinUrl);
     const capeTexture = capeUrl ? rawCapeTexture : undefined;
     React.useEffect(() => {
         if (capeTexture) configurePixelTexture(capeTexture);
-    }, [capeTexture]);
+        return () => {
+            if (capeUrl && capeUrl.startsWith('blob:') && capeTexture) {
+                useLoader.clear(THREE.TextureLoader, capeUrl);
+                capeTexture.dispose();
+            }
+        };
+    }, [capeTexture, capeUrl]);
 
     const playerModel = React.useMemo(
         () => createPlayerModel(skinTexture, capeTexture, version, slim),

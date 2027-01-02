@@ -47,8 +47,14 @@ export default function UserPage() {
   const [skinData, setSkinData] = React.useState<SkinData | null>(null)
   const [texturePreview, setTexturePreview] = React.useState<Partial<SkinData> | null>(null)
   const displayedSkin = skinData && { ...skinData, ...texturePreview }
+  // 防止 React StrictMode 双触发导致 NeedRefresh 阶段的 /authserver/refresh 并发两次：
+  // 后端保证单次刷新成功后原 token 立即失效，第二次 403 会把刚刷新的有效状态清掉。
+  const authCheckDispatched = React.useRef(false)
 
   React.useEffect(() => {
+    if (authCheckDispatched.current) return
+    authCheckDispatched.current = true
+
     const state = loadAuthState()
     if (!isTokenFresh(state)) {
       router.replace('/login/')
@@ -83,6 +89,12 @@ export default function UserPage() {
               }
             })
             .catch(re => {
+              // 若另一个标签页刚完成了刷新，采用新 token，不要把有效会话清掉。
+              const latest = loadAuthState()
+              if (latest.accessToken && latest.accessToken !== state.accessToken && isTokenFresh(latest)) {
+                setAppState(latest)
+                return
+              }
               const resp = re.response
               if (resp && resp.status === 403) {
                 toast.warning('登录已过期')

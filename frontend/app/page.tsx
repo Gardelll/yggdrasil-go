@@ -62,7 +62,11 @@ export default function Home() {
     if (verifyDispatched.current) return
     verifyDispatched.current = true
 
-    const token = params.get('emailVerifyToken')
+    const token = params.get('emailVerifyToken')?.trim()
+    if (!token) {
+      setState({ kind: 'error', message: '链接缺少验证令牌，请重新打开邮件中的链接' })
+      return
+    }
     axios
       .post(
         '/authserver/verifyEmail',
@@ -136,8 +140,8 @@ export default function Home() {
         <Button variant="outline" onClick={() => router.replace('/login/')}>
           返回登录
         </Button>
-        <Button variant="outline" onClick={() => router.replace('/reset/')}>
-          重新发送
+        <Button variant="outline" onClick={() => router.replace('/reset/?type=register')}>
+          重新发送验证邮件
         </Button>
         <Button onClick={() => router.replace('/register/')}>重新注册</Button>
       </div>
