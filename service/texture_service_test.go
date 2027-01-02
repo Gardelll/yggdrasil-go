@@ -708,3 +708,137 @@ func TestDeleteTexture_PersistsToTokenCache(t *testing.T) {
 		t.Fatalf("expected SKIN to be removed from token cache after DeleteTexture, got Textures=%v", refreshed.SelectedProfile.Textures)
 	}
 }
+
+// TestSetTexture_DoesNotOverwriteConcurrentPasswordResetOrRename verifies that
+// SetTexture updates only texture columns and reloads the user inside the
+// transaction, so a password reset or profile rename that completes while the
+// skin image is being downloaded is never silently reverted.
+func TestSetTexture_DoesNotOverwriteConcurrentPasswordResetOrRename(t *testing.T) {
+	pngBuf := bytes.Buffer{}
+	if err := png.Encode(&pngBuf, createTestImage(64, 64, 12, 34, 56)); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	body := pngBuf.Bytes()
+
+	downloadStarted := make(chan struct{})
+	releaseDownload := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(downloadStarted)
+		<-releaseDownload
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+
+	t.Cleanup(util.SetHostBlockerForTest(func(string) bool { return false }))
+	t.Cleanup(util.SetAddrBlockerForTest(func(net.IP) bool { return false }))
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	if err := db.AutoMigrate(&model.User{}, &model.Texture{}); err != nil {
+		t.Fatal(err)
+	}
+
+	userId := uuid.New()
+	user := model.User{
+		ID:                   userId,
+		Email:                "race@example.com",
+		Password:             "old-hash",
+		EmailVerified:        true,
+		PasswordResetVersion: 0,
+		ProfileName:          "OldName",
+	}
+	profile := model.NewProfile(userId, "OldName", model.STEVE, "")
+	user.SetProfile(&profile)
+	if err := db.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	tokenService := NewTokenService(newJSONRoundTripTokenCache())
+	textureService := NewTextureService(tokenService, db)
+	token, err := tokenService.AcquireToken(&user, nil, &profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- textureService.SetTexture(token.AccessToken, userId, srv.URL+"/skin.png", "SKIN", nil)
+	}()
+
+	<-downloadStarted
+	// Simulate a concurrent password reset + profile rename while the image is downloading.
+	if err := db.Model(&model.User{}).Where("id = ?", userId).Updates(map[string]any{
+		"password":               "new-hash",
+		"password_reset_version": 1,
+		"profile_name":           "NewName",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	close(releaseDownload)
+
+	if err := <-done; err != nil {
+		t.Fatalf("SetTexture failed: %v", err)
+	}
+
+	var stored model.User
+	if err := db.First(&stored, userId).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stored.Password != "new-hash" || stored.PasswordResetVersion != 1 || stored.ProfileName != "NewName" {
+		t.Fatalf("SetTexture reverted concurrent updates: password=%q version=%d name=%q",
+			stored.Password, stored.PasswordResetVersion, stored.ProfileName)
+	}
+	storedProfile, err := stored.Profile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := storedProfile.Textures["SKIN"]; !ok {
+		t.Fatalf("expected SKIN texture to be saved, got %v", storedProfile.Textures)
+	}
+}
+
+// TestSetTexture_RejectsRevokedTokenDuringDownload verifies that revoking the
+// session while the outbound download is in-flight prevents DB writes.
+func TestSetTexture_RejectsRevokedTokenDuringDownload(t *testing.T) {
+	pngBuf := bytes.Buffer{}
+	if err := png.Encode(&pngBuf, createTestImage(64, 64, 21, 43, 65)); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	body := pngBuf.Bytes()
+
+	downloadStarted := make(chan struct{})
+	releaseDownload := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(downloadStarted)
+		<-releaseDownload
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+
+	t.Cleanup(util.SetHostBlockerForTest(func(string) bool { return false }))
+	t.Cleanup(util.SetAddrBlockerForTest(func(net.IP) bool { return false }))
+
+	textureService, tokenService, token, user := setupTextureServiceWithRedisLikeCache(t)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- textureService.SetTexture(token.AccessToken, user.ID, srv.URL+"/skin.png", "SKIN", nil)
+	}()
+
+	<-downloadStarted
+	tokenService.RemoveToken(token)
+	close(releaseDownload)
+
+	if err := <-done; err == nil {
+		t.Fatal("expected SetTexture to fail after token was revoked during download")
+	}
+}

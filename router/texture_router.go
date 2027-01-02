@@ -60,12 +60,10 @@ func (t *textureRouterImpl) SetTexture(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusForbidden, util.NewForbiddenOperationError(err.Error()))
 		return
 	}
-	bearerToken := c.GetHeader("Authorization")
-	if len(bearerToken) < 8 {
-		c.AbortWithStatusJSON(http.StatusUnauthorized, util.NewForbiddenOperationError(util.MessageInvalidToken))
+	accessToken, ok := parseBearerToken(c)
+	if !ok {
 		return
 	}
-	accessToken := bearerToken[7:]
 	profileId, err := util.ToUUID(c.Param("uuid"))
 	if err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, util.NewIllegalArgumentError(err.Error()))
@@ -89,12 +87,10 @@ func (t *textureRouterImpl) SetTexture(c *gin.Context) {
 }
 
 func (t *textureRouterImpl) UploadTexture(c *gin.Context) {
-	bearerToken := c.GetHeader("Authorization")
-	if len(bearerToken) < 8 {
-		c.AbortWithStatusJSON(http.StatusUnauthorized, util.NewForbiddenOperationError(util.MessageInvalidToken))
+	accessToken, ok := parseBearerToken(c)
+	if !ok {
 		return
 	}
-	accessToken := bearerToken[7:]
 	profileId, err := util.ToUUID(c.Param("uuid"))
 	if err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, util.NewIllegalArgumentError(err.Error()))
@@ -152,12 +148,10 @@ func (t *textureRouterImpl) UploadTexture(c *gin.Context) {
 }
 
 func (t *textureRouterImpl) DeleteTexture(c *gin.Context) {
-	bearerToken := c.GetHeader("Authorization")
-	if len(bearerToken) < 8 {
-		c.AbortWithStatusJSON(http.StatusUnauthorized, util.NewForbiddenOperationError(util.MessageInvalidToken))
+	accessToken, ok := parseBearerToken(c)
+	if !ok {
 		return
 	}
-	accessToken := bearerToken[7:]
 	profileId, err := util.ToUUID(c.Param("uuid"))
 	if err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, util.NewIllegalArgumentError(err.Error()))

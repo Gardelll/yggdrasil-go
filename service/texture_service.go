@@ -20,8 +20,10 @@ package service
 import (
 	"bytes"
 	"context"
+	"errors"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"image"
 	_ "image/jpeg"
 	"image/png"
@@ -41,14 +43,16 @@ type TextureService interface {
 }
 
 type textureServiceImpl struct {
-	tokenService TokenService
-	db           *gorm.DB
+	tokenService   TokenService
+	db             *gorm.DB
+	outboundClient *http.Client
 }
 
 func NewTextureService(tokenService TokenService, db *gorm.DB) TextureService {
 	textureService := textureServiceImpl{
-		tokenService: tokenService,
-		db:           db,
+		tokenService:   tokenService,
+		db:             db,
+		outboundClient: util.SafeOutboundHTTPClient(10 * time.Second),
 	}
 	return &textureService
 }
@@ -75,8 +79,11 @@ func (t *textureServiceImpl) SetTexture(accessToken string, profileId uuid.UUID,
 	if token.SelectedProfile.Id != profileId {
 		return util.NewForbiddenOperationError("Profile mismatch.")
 	}
-	user := model.User{}
-	if err := t.db.First(&user, profileId).Error; err != nil {
+	var count int64
+	if err := t.db.Model(&model.User{}).Where("id = ?", profileId).Count(&count).Error; err != nil {
+		return err
+	}
+	if count == 0 {
 		return util.NewForbiddenOperationError(util.MessageProfileNotFound)
 	}
 	skinDownloadUrl, err := util.ValidateOutboundURL(skinUrl)
@@ -89,33 +96,46 @@ func (t *textureServiceImpl) SetTexture(accessToken string, profileId uuid.UUID,
 	if err != nil {
 		return util.NewIllegalArgumentError("Invalid skin url: " + err.Error())
 	}
-	client := util.SafeOutboundHTTPClient(10 * time.Second)
-	response, err := client.Do(req)
+	response, err := t.outboundClient.Do(req)
 	if err != nil {
-		return err
+		if strings.Contains(strings.ToLower(err.Error()), "blocked") ||
+			strings.Contains(strings.ToLower(err.Error()), "refused") {
+			return util.NewIllegalArgumentError("Refusing to fetch from blocked host")
+		}
+		return util.NewIllegalArgumentError("Failed to fetch texture from URL")
 	}
 	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return util.NewIllegalArgumentError("Failed to fetch texture from URL")
+	}
 	if response.ContentLength > 1048576 {
 		return util.NewIllegalArgumentError("File too large(more than 1MiB)")
 	}
 	reader := io.LimitReader(response.Body, 1048576)
 	var header bytes.Buffer
 	conf, _, err := image.DecodeConfig(io.TeeReader(reader, &header))
-	if err != nil || conf.Width > 1024 || conf.Height > 1024 {
+	if err != nil || conf.Width <= 0 || conf.Height <= 0 || conf.Width > 1024 || conf.Height > 1024 {
 		return util.NewIllegalArgumentError("Image too large(max 1024 pixels each dimension)")
 	}
 	im, _, err := image.Decode(io.MultiReader(&header, reader))
 	if err != nil {
 		return err
 	}
+	// Re-verify session after potentially slow outbound download.
+	if token, ok := t.tokenService.GetToken(accessToken); !ok ||
+		token.GetAvailableLevel() != model.Valid || token.SelectedProfile.Id != profileId {
+		return util.NewForbiddenOperationError(util.MessageInvalidToken)
+	}
+	user := model.User{ID: profileId}
 	err = t.saveTexture(&user, im, textureType, modelType)
 	if err != nil {
 		return err
-	} else {
-		profile, _ := user.Profile()
-		t.tokenService.UpdateProfile(user.ID, profile)
-		return nil
 	}
+	profile, err := user.Profile()
+	if err == nil {
+		t.tokenService.UpdateProfile(user.ID, profile)
+	}
+	return nil
 }
 
 func (t *textureServiceImpl) UploadTexture(accessToken string, profileId uuid.UUID, skinReader io.Reader, textureType string, modelType *model.ModelType) error {
@@ -126,28 +146,60 @@ func (t *textureServiceImpl) UploadTexture(accessToken string, profileId uuid.UU
 	if token.SelectedProfile.Id != profileId {
 		return util.NewForbiddenOperationError("Profile mismatch.")
 	}
-	user := model.User{}
-	if err := t.db.First(&user, profileId).Error; err != nil {
+	var count int64
+	if err := t.db.Model(&model.User{}).Where("id = ?", profileId).Count(&count).Error; err != nil {
+		return err
+	}
+	if count == 0 {
 		return util.NewForbiddenOperationError(util.MessageProfileNotFound)
 	}
 	reader := io.LimitReader(skinReader, 1048576)
 	var header bytes.Buffer
 	conf, _, err := image.DecodeConfig(io.TeeReader(reader, &header))
-	if err != nil || conf.Width > 1024 || conf.Height > 1024 {
+	if err != nil || conf.Width <= 0 || conf.Height <= 0 || conf.Width > 1024 || conf.Height > 1024 {
 		return util.NewIllegalArgumentError("Image too large(max 1024 pixels each dimension)")
 	}
 	im, _, err := image.Decode(io.MultiReader(&header, reader))
 	if err != nil {
 		return err
 	}
+	user := model.User{ID: profileId}
 	err = t.saveTexture(&user, im, textureType, modelType)
 	if err != nil {
 		return err
-	} else {
-		profile, _ := user.Profile()
+	}
+	profile, err := user.Profile()
+	if err == nil {
 		t.tokenService.UpdateProfile(user.ID, profile)
+	}
+	return nil
+}
+
+func lockUserForTextureTx(tx *gorm.DB, profileId uuid.UUID) (model.User, error) {
+	if tx.Dialector.Name() == "sqlite" {
+		if err := tx.Model(&model.User{}).Where("id = ?", profileId).UpdateColumn("id", gorm.Expr("id")).Error; err != nil {
+			return model.User{}, err
+		}
+	}
+	var current model.User
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&current, profileId).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return model.User{}, util.NewForbiddenOperationError(util.MessageProfileNotFound)
+		}
+		return model.User{}, err
+	}
+	return current, nil
+}
+
+func decrementOrDeleteTextureTx(tx *gorm.DB, hash string) error {
+	res := tx.Model(&model.Texture{}).Where("hash = ? AND used > 1", hash).Update("used", gorm.Expr("used - 1"))
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected > 0 {
 		return nil
 	}
+	return tx.Where("hash = ? AND used <= 1", hash).Delete(&model.Texture{}).Error
 }
 
 func (t *textureServiceImpl) DeleteTexture(accessToken string, profileId uuid.UUID, textureType string) error {
@@ -158,38 +210,39 @@ func (t *textureServiceImpl) DeleteTexture(accessToken string, profileId uuid.UU
 	if token.SelectedProfile.Id != profileId {
 		return util.NewForbiddenOperationError("Profile mismatch.")
 	}
-	user := model.User{}
-	if err := t.db.First(&user, profileId).Error; err != nil {
-		return util.NewForbiddenOperationError(util.MessageProfileNotFound)
-	}
 	textureType = strings.ToUpper(textureType)
 	if textureType != "SKIN" && textureType != "CAPE" {
 		textureType = "SKIN"
 	}
-	profile, err := user.Profile()
-	if err != nil {
-		return err
-	}
-	hash, ok := profile.Textures[textureType]
-	if !ok {
-		return util.NewForbiddenOperationError(util.MessageProfileNotFound)
-	}
-	delete(profile.Textures, textureType)
+	var updatedProfile *model.Profile
 	if err := t.db.Transaction(func(tx *gorm.DB) error {
-		texture := model.Texture{}
-		if err := tx.Select("hash", "used").First(&texture, "hash = ?", hash).Error; err == nil {
-			if texture.Used < 2 {
-				tx.Delete(&texture)
-			} else {
-				tx.Model(&texture).Update("used", gorm.Expr("used - ?", 1))
-			}
+		current, err := lockUserForTextureTx(tx, profileId)
+		if err != nil {
+			return err
 		}
-		user.SetProfile(profile)
-		return tx.Save(&user).Error
+		profile, err := current.Profile()
+		if err != nil {
+			return err
+		}
+		hash, ok := profile.Textures[textureType]
+		if !ok {
+			return util.NewForbiddenOperationError(util.MessageProfileNotFound)
+		}
+		delete(profile.Textures, textureType)
+		if err := decrementOrDeleteTextureTx(tx, hash); err != nil {
+			return err
+		}
+		current.SetProfile(profile)
+		if err := tx.Model(&model.User{}).Where("id = ?", current.ID).
+			Update("serialized_textures", current.SerializedTextures).Error; err != nil {
+			return err
+		}
+		updatedProfile = profile
+		return nil
 	}); err != nil {
 		return err
 	}
-	t.tokenService.UpdateProfile(user.ID, profile)
+	t.tokenService.UpdateProfile(profileId, updatedProfile)
 	return nil
 }
 
@@ -205,7 +258,11 @@ func (t *textureServiceImpl) saveTexture(user *model.User, skinImage image.Image
 		textureType = "SKIN"
 	}
 	return t.db.Transaction(func(tx *gorm.DB) error {
-		profile, err := user.Profile()
+		current, err := lockUserForTextureTx(tx, user.ID)
+		if err != nil {
+			return err
+		}
+		profile, err := current.Profile()
 		if err != nil {
 			return err
 		}
@@ -216,12 +273,14 @@ func (t *textureServiceImpl) saveTexture(user *model.User, skinImage image.Image
 		oldHash, oldExist := profile.Textures[textureType]
 		texture := model.Texture{}
 		if err := tx.First(&texture, "hash = ?", hash).Error; err != nil {
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
 			// Texture does not exist, create new texture with used = 1
 			texture.Hash = hash
 			texture.Used = 1
 			buffer := bytes.Buffer{}
-			err := png.Encode(&buffer, skinImage)
-			if err != nil {
+			if err := png.Encode(&buffer, skinImage); err != nil {
 				return err
 			}
 			texture.Data = buffer.Bytes()
@@ -235,21 +294,26 @@ func (t *textureServiceImpl) saveTexture(user *model.User, skinImage image.Image
 			// - Replacing with different texture (oldHash != hash)
 			// Do NOT increment if re-uploading same texture (oldHash == hash)
 			if !oldExist || oldHash != hash {
-				tx.Model(&texture).Update("used", gorm.Expr("used + ?", 1))
-			}
-		}
-		if oldExist && oldHash != hash {
-			oldTexture := model.Texture{}
-			if err := tx.Select("hash", "used").First(&oldTexture, "hash = ?", oldHash).Error; err == nil {
-				if oldTexture.Used < 2 {
-					tx.Delete(&oldTexture)
-				} else {
-					tx.Model(&oldTexture).Update("used", gorm.Expr("used - ?", 1))
+				if err := tx.Model(&model.Texture{}).Where("hash = ?", hash).
+					Update("used", gorm.Expr("used + ?", 1)).Error; err != nil {
+					return err
 				}
 			}
 		}
+		if oldExist && oldHash != hash {
+			if err := decrementOrDeleteTextureTx(tx, oldHash); err != nil {
+				return err
+			}
+		}
 		profile.Textures[textureType] = hash
-		user.SetProfile(profile)
-		return tx.Save(&user).Error
+		current.SetProfile(profile)
+		if err := tx.Model(&model.User{}).Where("id = ?", current.ID).Updates(map[string]any{
+			"profile_model_type":  current.ProfileModelType,
+			"serialized_textures": current.SerializedTextures,
+		}).Error; err != nil {
+			return err
+		}
+		*user = current
+		return nil
 	})
 }

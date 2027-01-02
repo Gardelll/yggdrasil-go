@@ -220,12 +220,7 @@ func (u *userRouterImpl) QueryProfile(c *gin.Context) {
 		return
 	}
 	unsigned := "true" == c.DefaultQuery("unsigned", "false")
-	var textureBaseUrl string
-	if len(u.skinRootUrl) > 0 {
-		textureBaseUrl = strings.TrimRight(u.skinRootUrl, "/") + "/textures"
-	} else {
-		textureBaseUrl = c.Request.URL.Scheme + "://" + c.Request.URL.Hostname() + "/textures"
-	}
+	textureBaseUrl := resolveTextureBaseURL(c, u.skinRootUrl)
 	response, err := u.userService.QueryProfile(c.Request.Context(), profileId, unsigned, textureBaseUrl)
 	if err != nil {
 		util.HandleError(c, err)
@@ -265,14 +260,22 @@ func (u *userRouterImpl) PlayerBlockList(c *gin.Context) {
 	})
 }
 
-func (u *userRouterImpl) ProfileKey(c *gin.Context) {
+func parseBearerToken(c *gin.Context) (string, bool) {
 	authorization := strings.Fields(c.GetHeader("Authorization"))
 	if len(authorization) != 2 || !strings.EqualFold(authorization[0], "Bearer") {
 		c.Header("WWW-Authenticate", "Bearer")
 		c.AbortWithStatusJSON(http.StatusUnauthorized, util.NewForbiddenOperationError(util.MessageInvalidToken))
+		return "", false
+	}
+	return authorization[1], true
+}
+
+func (u *userRouterImpl) ProfileKey(c *gin.Context) {
+	accessToken, ok := parseBearerToken(c)
+	if !ok {
 		return
 	}
-	response, err := u.userService.ProfileKey(authorization[1])
+	response, err := u.userService.ProfileKey(accessToken)
 	if err != nil {
 		if authErr, ok := err.(util.YggdrasilError); ok && authErr.Status == http.StatusUnauthorized {
 			c.Header("WWW-Authenticate", "Bearer")
@@ -296,6 +299,9 @@ func (u *userRouterImpl) SendEmail(c *gin.Context) {
 		tokenType = service.RegisterToken
 	case "resetPassword":
 		tokenType = service.ResetPasswordToken
+	default:
+		c.AbortWithStatusJSON(http.StatusBadRequest, util.NewIllegalArgumentError("invalid emailType"))
+		return
 	}
 	err = u.userService.SendEmail(request.Email, tokenType, c.ClientIP())
 	if err != nil {

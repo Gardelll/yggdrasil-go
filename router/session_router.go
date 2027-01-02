@@ -60,16 +60,28 @@ func (s *sessionRouterImpl) JoinServer(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
+func resolveTextureBaseURL(c *gin.Context, skinRootUrl string) string {
+	if len(skinRootUrl) > 0 {
+		return strings.TrimRight(skinRootUrl, "/") + "/textures"
+	}
+	scheme := "http"
+	if proto := c.GetHeader("X-Forwarded-Proto"); proto != "" {
+		scheme = strings.TrimSpace(strings.Split(proto, ",")[0])
+	} else if c.Request.TLS != nil {
+		scheme = "https"
+	}
+	host := c.Request.Host
+	if host == "" {
+		host = c.Request.URL.Host
+	}
+	return scheme + "://" + host + "/textures"
+}
+
 func (s *sessionRouterImpl) HasJoinedServer(c *gin.Context) {
 	username := c.Query("username")
 	serverId := c.Query("serverId")
 	ip := c.Query("ip")
-	var textureBaseUrl string
-	if len(s.skinRootUrl) > 0 {
-		textureBaseUrl = strings.TrimRight(s.skinRootUrl, "/") + "/textures"
-	} else {
-		textureBaseUrl = c.Request.URL.Scheme + "://" + c.Request.URL.Hostname() + "/textures"
-	}
+	textureBaseUrl := resolveTextureBaseURL(c, s.skinRootUrl)
 	response, err := s.sessionService.HasJoinedServer(c.Request.Context(), serverId, username, ip, textureBaseUrl)
 	if err != nil {
 		util.HandleError(c, err)
