@@ -61,6 +61,11 @@ const (
 	OpGetPublicKeys = "GetPublicKeys"
 )
 
+type upstreamCircuit struct {
+	lastErr error
+	retryAt time.Time
+}
+
 // UpstreamServiceState represents the runtime state of an upstream service
 type UpstreamServiceState struct {
 	ID              string        // Unique identifier
@@ -73,11 +78,11 @@ type UpstreamServiceState struct {
 	Timeout         time.Duration // Request timeout
 	Proxy           string        // Effective proxy URL ("" means direct); informational only
 	client          *http.Client  // Per-upstream HTTP client (with proxy transport if configured)
-	Status          UpstreamStatus
-	LastErr         error
-	LastFail        time.Time
-	FailCnt         int
-	RetryAt         time.Time
+
+	sharedCircuit    upstreamCircuit
+	hasJoinedCircuit upstreamCircuit
+	LastFail         time.Time
+	FailCnt          int
 
 	// Statistics
 	TotalRequests int64
@@ -85,6 +90,14 @@ type UpstreamServiceState struct {
 	TotalDuration time.Duration
 
 	mu sync.RWMutex // Protects the state fields
+}
+
+// circuit returns the circuit for an operation. The caller holds the state lock.
+func (s *UpstreamServiceState) circuit(operation string) *upstreamCircuit {
+	if operation == OpHasJoined {
+		return &s.hasJoinedCircuit
+	}
+	return &s.sharedCircuit
 }
 
 // UpstreamRequest represents a request to upstream services
@@ -288,7 +301,6 @@ func NewUpstreamService(config *util.UpstreamConfig, upstreamConfigs []*util.Ups
 			Timeout:         time.Duration(cfg.Timeout) * time.Millisecond,
 			Proxy:           cfg.Proxy,
 			client:          client,
-			Status:          StatusAvailable, // Initially all upstreams are available
 		}
 
 		upstreams[cfg.Id] = state
@@ -321,18 +333,24 @@ func (u *upstreamService) GetUpstreamStatus() map[string]*UpstreamStatusInfo {
 		info := &UpstreamStatusInfo{
 			ID:            state.ID,
 			URL:           state.ProfileURL, // Use ProfileURL as representative
-			Status:        string(state.Status),
+			Status:        string(StatusAvailable),
 			FailureCount:  state.FailCnt,
 			TotalRequests: state.TotalRequests,
 			SuccessCount:  state.SuccessCount,
 		}
 
 		if !state.LastFail.IsZero() {
-			info.LastFailure = &state.LastFail
+			lastFail := state.LastFail
+			info.LastFailure = &lastFail
 		}
 
-		if state.LastErr != nil {
-			info.LastFailureReason = state.LastErr.Error()
+		circuit := state.sharedCircuit
+		if state.hasJoinedCircuit.retryAt.After(circuit.retryAt) {
+			circuit = state.hasJoinedCircuit
+		}
+		if circuit.lastErr != nil {
+			info.Status = string(StatusUnavailable)
+			info.LastFailureReason = circuit.lastErr.Error()
 		}
 
 		if state.SuccessCount > 0 {
@@ -346,25 +364,18 @@ func (u *upstreamService) GetUpstreamStatus() map[string]*UpstreamStatusInfo {
 	return result
 }
 
-// markUpstreamUnavailable marks an upstream as unavailable
-func (u *upstreamService) markUpstreamUnavailable(upstreamID string, err error) {
-	state, exists := u.upstreams[upstreamID]
-	if !exists {
-		return
-	}
-
+func (u *upstreamService) markUpstreamUnavailable(state *UpstreamServiceState, operation string, err error) {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 
-	state.Status = StatusUnavailable
-	state.LastErr = err
 	state.LastFail = time.Now()
 	state.FailCnt++
 
-	// Set retry time based on recovery timeout
-	state.RetryAt = time.Now().Add(time.Duration(u.config.RecoveryTimeout) * time.Millisecond)
+	circuit := state.circuit(operation)
+	circuit.lastErr = err
+	circuit.retryAt = state.LastFail.Add(time.Duration(u.config.RecoveryTimeout) * time.Millisecond)
 
-	log.Printf("Upstream %s marked as unavailable: %v (failure count: %d)", upstreamID, err, state.FailCnt)
+	log.Printf("Upstream %s marked as unavailable for %s: %v (failure count: %d)", state.ID, operation, err, state.FailCnt)
 }
 
 // isUpstreamHealthError reports whether an HTTP status code signals a problem
@@ -375,35 +386,24 @@ func isUpstreamHealthError(statusCode int) bool {
 	return statusCode >= 500 || statusCode == http.StatusTooManyRequests
 }
 
-// markUpstreamAvailable marks an upstream as available (after successful recovery)
-func (u *upstreamService) markUpstreamAvailable(upstreamID string) {
-	state, exists := u.upstreams[upstreamID]
-	if !exists {
-		return
-	}
-
+func (u *upstreamService) markUpstreamAvailable(state *UpstreamServiceState, operation string) {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 
-	if state.Status == StatusUnavailable {
-		log.Printf("Upstream %s recovered and marked as available", upstreamID)
+	circuit := state.circuit(operation)
+	if circuit.lastErr != nil {
+		log.Printf("Upstream %s recovered for %s", state.ID, operation)
+		*circuit = upstreamCircuit{}
 	}
-
-	state.Status = StatusAvailable
-	state.LastErr = nil
 }
 
-// shouldRetryUnavailableUpstream determines if an unavailable upstream should be retried
-func (u *upstreamService) shouldRetryUnavailableUpstream(state *UpstreamServiceState) bool {
+// canQueryUpstream includes available upstreams and upstreams due for a retry.
+func (u *upstreamService) canQueryUpstream(state *UpstreamServiceState, operation string) bool {
 	state.mu.RLock()
-	defer state.mu.RUnlock()
+	retryAt := state.circuit(operation).retryAt
+	state.mu.RUnlock()
 
-	if state.Status == StatusAvailable {
-		return true
-	}
-
-	// Check if recovery timeout has passed
-	if time.Now().After(state.RetryAt) {
+	if retryAt.IsZero() || time.Now().After(retryAt) {
 		return true
 	}
 
@@ -423,18 +423,11 @@ func (u *upstreamService) incrementRequestCounter() {
 }
 
 // getAvailableUpstreams returns a list of available upstream services
-func (u *upstreamService) getAvailableUpstreams() []*UpstreamServiceState {
+func (u *upstreamService) getAvailableUpstreams(operation string) []*UpstreamServiceState {
 	var available []*UpstreamServiceState
 
 	for _, state := range u.upstreams {
-		state.mu.RLock()
-		isAvailable := state.Status == StatusAvailable
-		state.mu.RUnlock()
-
-		if isAvailable {
-			available = append(available, state)
-		} else if u.shouldRetryUnavailableUpstream(state) {
-			// Include unavailable upstreams that should be retried
+		if u.canQueryUpstream(state, operation) {
 			available = append(available, state)
 		}
 	}
@@ -468,7 +461,7 @@ func (u *upstreamService) logRequest(req *UpstreamRequest, result *AggregatedRes
 func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *UpstreamRequest,
 	reqFunc func(*UpstreamServiceState) (*UpstreamResponse, error)) *AggregatedResult {
 
-	availableUpstreams := u.getAvailableUpstreams()
+	availableUpstreams := u.getAvailableUpstreams(req.Operation)
 	if len(availableUpstreams) == 0 {
 		return &AggregatedResult{
 			RequestID:    req.ID,
@@ -518,7 +511,7 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 				state.mu.Unlock()
 
 				// Mark upstream as unavailable
-				u.markUpstreamUnavailable(state.ID, err)
+				u.markUpstreamUnavailable(state, req.Operation, err)
 			} else if resp != nil {
 				upstreamResp.IsSuccess = resp.IsSuccess
 				upstreamResp.StatusCode = resp.StatusCode
@@ -541,7 +534,7 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 					state.mu.Unlock()
 
 					// Mark as available (in case it was recovered)
-					u.markUpstreamAvailable(state.ID)
+					u.markUpstreamAvailable(state, req.Operation)
 				} else {
 					if resp.Error != nil {
 						upstreamResp.ErrorMsg = resp.Error.Error()
@@ -559,7 +552,10 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 						if failErr == nil {
 							failErr = fmt.Errorf("upstream HTTP %d", resp.StatusCode)
 						}
-						u.markUpstreamUnavailable(state.ID, failErr)
+						u.markUpstreamUnavailable(state, req.Operation, failErr)
+					} else if req.Operation == OpHasJoined && resp.StatusCode == http.StatusNoContent && resp.Error == nil {
+						// A session miss is still evidence that the endpoint recovered.
+						u.markUpstreamAvailable(state, req.Operation)
 					}
 				}
 			}

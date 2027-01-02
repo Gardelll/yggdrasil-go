@@ -263,6 +263,73 @@ func TestHasJoinedCallerCancellationDoesNotTripBreaker(t *testing.T) {
 	}
 }
 
+func TestHasJoinedNoContentClosesCircuit(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			<-r.Context().Done()
+		case 2:
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			_, _ = fmt.Fprint(w, `{"id":"1234567890abcdef1234567890abcdef","name":"Alice"}`)
+		}
+	}))
+	defer server.Close()
+
+	svc, err := NewUpstreamService(&util.UpstreamConfig{PoolSize: 2, RetryInterval: 2, RecoveryTimeout: 60000}, []*util.UpstreamServiceConfig{
+		{Id: "provider", HasJoinedURL: server.URL, Timeout: 200},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := svc.HasJoined(ctx, "Alice", "test-server", nil); err != ErrAllUpstreamsFailed {
+		t.Fatalf("initial lookup returned %v, want timeout failure", err)
+	}
+	if profile, err := svc.HasJoined(ctx, "Alice", "test-server", nil); profile != nil || err != nil {
+		t.Fatalf("recovery lookup returned (%+v, %v), want a session miss", profile, err)
+	}
+	if info := svc.GetUpstreamStatus()["provider"]; info.Status != string(StatusAvailable) || info.SuccessCount != 0 {
+		t.Errorf("status after 204 = %+v, want available with no successful matches", info)
+	}
+	profile, err := svc.HasJoined(ctx, "Alice", "test-server", nil)
+	if err != nil || profile == nil || profile.Name != "Alice" || calls.Load() != 3 {
+		t.Fatalf("lookup after recovery returned (%+v, %v), calls = %d, want a matching profile", profile, err, calls.Load())
+	}
+}
+
+func TestHasJoinedCircuitDoesNotAffectPublicKeys(t *testing.T) {
+	var joinCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/hasJoined" {
+			joinCalls.Add(1)
+			<-r.Context().Done()
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"profilePropertyKeys":[{"publicKey":"test-key"}]}`)
+	}))
+	defer server.Close()
+
+	svc, err := NewUpstreamService(&util.UpstreamConfig{PoolSize: 2, RetryInterval: 100, RecoveryTimeout: 60000}, []*util.UpstreamServiceConfig{
+		{Id: "provider", HasJoinedURL: server.URL + "/hasJoined", PublicKeysURL: server.URL + "/publickeys", Timeout: 200},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := svc.HasJoined(ctx, "Alice", "test-server", nil); err != ErrAllUpstreamsFailed {
+		t.Fatalf("initial lookup returned %v, want timeout failure", err)
+	}
+	keys, complete, err := svc.GetPublicKeys(ctx)
+	if err != nil || !complete || keys == nil || len(keys.ProfilePropertyKeys) != 1 || keys.ProfilePropertyKeys[0].PublicKey != "test-key" {
+		t.Errorf("public key lookup returned (%+v, %t, %v), want the provider's key", keys, complete, err)
+	}
+	if _, err := svc.HasJoined(ctx, "Alice", "test-server", nil); err != ErrAllUpstreamsFailed || joinCalls.Load() != 1 {
+		t.Fatalf("public key lookup affected the hasJoined circuit, error = %v, join calls = %d", err, joinCalls.Load())
+	}
+}
+
 // TestUpstreamHTTP4xxDoesNotTripBreaker verifies that a 404 (or any other 4xx)
 // from an upstream — which is a legitimate per-request answer like "user not
 // found", not an upstream health signal — does NOT mark the upstream as
@@ -520,7 +587,7 @@ func TestHasJoinedIgnoresInvalidSuccessResponses(t *testing.T) {
 // TestNewUpstreamService_NonPositiveConfigFallback verifies that NewUpstreamService
 // normalizes non-positive RetryInterval / PoolSize / RecoveryTimeout values to safe
 // defaults. Previously a misconfigured `retry_interval = 0` (e.g. via INI override)
-// would crash shouldRetryUnavailableUpstream with an integer divide-by-zero panic
+// would crash canQueryUpstream with an integer divide-by-zero panic
 // the first time an upstream was marked unavailable and re-evaluated; and a
 // `pool_size = 0` would cause semaphore.NewWeighted(0) to block all Acquire calls
 // forever, hanging every lookup.
@@ -594,8 +661,7 @@ func TestNewUpstreamService_NonPositiveConfigFallback(t *testing.T) {
 	// short-circuit does not fire. With RetryInterval == 0 (pre-fix) this
 	// path panicked with "integer divide by zero".
 	state.mu.Lock()
-	state.Status = StatusUnavailable
-	state.RetryAt = time.Now().Add(time.Hour)
+	state.sharedCircuit.retryAt = time.Now().Add(time.Hour)
 	state.mu.Unlock()
 
 	// Make sure requestCounter is non-zero so the modulo is actually evaluated
@@ -605,11 +671,11 @@ func TestNewUpstreamService_NonPositiveConfigFallback(t *testing.T) {
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
-				t.Fatalf("shouldRetryUnavailableUpstream panicked: %v "+
+				t.Fatalf("canQueryUpstream panicked: %v "+
 					"(retry_interval must be normalized to avoid divide-by-zero)", r)
 			}
 		}()
-		_ = impl.shouldRetryUnavailableUpstream(state)
+		_ = impl.canQueryUpstream(state, OpLookupProfile)
 	}()
 }
 
