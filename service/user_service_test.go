@@ -20,7 +20,9 @@ package service
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
+	"time"
 	"yggdrasil-go/cache"
 	"yggdrasil-go/dto"
 	"yggdrasil-go/model"
@@ -305,4 +307,137 @@ func containsMiddle(s, substr string) bool {
 		}
 	}
 	return false
+}
+
+// fakeNameUpstream records the names which are looked up in the upstream service
+type fakeNameUpstream struct {
+	IUpstreamService
+	lookedUp []string
+}
+
+func (f *fakeNameUpstream) LookupByName(_ context.Context, username string) (*dto.UpstreamProfileResponse, error) {
+	f.lookedUp = append(f.lookedUp, username)
+	return nil, nil
+}
+
+func (f *fakeNameUpstream) LookupBulkProfiles(_ context.Context, usernames []string) ([]*dto.ProfileResponse, error) {
+	f.lookedUp = append(f.lookedUp, usernames...)
+	return nil, nil
+}
+
+func newProfileNameTestService(t *testing.T) (UserService, TokenService, *gorm.DB, *fakeNameUpstream) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("Failed to connect to database: %v", err)
+	}
+	if err = db.AutoMigrate(&model.User{}); err != nil {
+		t.Fatalf("Failed to migrate database: %v", err)
+	}
+	regTokenCache := cache.NewCache[model.RegToken](nil, "reg_token", 10000000)
+	regTokenService := NewRegTokenService(regTokenCache, &SmtpConfig{Enabled: false})
+	tokenCache := cache.NewIndexedCache[*model.Token](nil, "token", 10000000)
+	tokenService := NewTokenService(tokenCache)
+	profileKeyCache := cache.NewCache[*dto.ProfileKeyPair](nil, "profile_key", 10000)
+	upstream := &fakeNameUpstream{}
+	return NewUserService(tokenService, regTokenService, db, profileKeyCache, upstream, false), tokenService, db, upstream
+}
+
+func createProfileNameTestUser(t *testing.T, db *gorm.DB, profileName string, createdAt time.Time) model.User {
+	user := model.User{
+		ID:          uuid.New(),
+		CreatedAt:   createdAt,
+		Email:       uuid.NewString() + "@example.com",
+		ProfileName: profileName,
+	}
+	if err := db.Create(&user).Error; err != nil {
+		t.Fatalf("Failed to create user: %v", err)
+	}
+	return user
+}
+
+// TestProfileNameLookupIgnoresCase tests that lookups ignore case and return the stored capitalisation
+func TestProfileNameLookupIgnoresCase(t *testing.T) {
+	userService, _, db, upstream := newProfileNameTestService(t)
+	user := createProfileNameTestUser(t, db, "TestCaps", time.Now())
+	expected := dto.ProfileResponse{Id: util.UnsignedString(user.ID), Name: "TestCaps"}
+
+	for _, name := range []string{"TestCaps", "testcaps", "TESTCAPS"} {
+		response, err := userService.UsernameToUUID(context.Background(), name)
+		if err != nil || response == nil || *response != expected {
+			t.Errorf("UsernameToUUID(%q) = %v, %v, want %v", name, response, err, expected)
+		}
+	}
+
+	responses, err := userService.QueryUUIDs(context.Background(), []string{"testcaps", "TESTCAPS", "Nobody"})
+	if err != nil || len(responses) != 1 || responses[0] != expected {
+		t.Errorf("QueryUUIDs = %v, %v, want [%v]", responses, err, expected)
+	}
+	if !slices.Equal(upstream.lookedUp, []string{"Nobody"}) {
+		t.Errorf("Expected only unknown names to be sent upstream, got %v", upstream.lookedUp)
+	}
+}
+
+// TestProfileNameLookupWithCaseDuplicates tests databases which already contain names differing only in case
+func TestProfileNameLookupWithCaseDuplicates(t *testing.T) {
+	userService, _, db, _ := newProfileNameTestService(t)
+	now := time.Now()
+	newer := createProfileNameTestUser(t, db, "dupname", now)
+	older := createProfileNameTestUser(t, db, "DupName", now.Add(-time.Hour))
+
+	for name, user := range map[string]model.User{"dupname": newer, "DupName": older, "DUPNAME": older} {
+		expected := dto.ProfileResponse{Id: util.UnsignedString(user.ID), Name: user.ProfileName}
+		response, err := userService.UsernameToUUID(context.Background(), name)
+		if err != nil || response == nil || *response != expected {
+			t.Errorf("UsernameToUUID(%q) = %v, %v, want %v", name, response, err, expected)
+		}
+		responses, err := userService.QueryUUIDs(context.Background(), []string{name})
+		if err != nil || len(responses) != 1 || responses[0] != expected {
+			t.Errorf("QueryUUIDs(%q) = %v, %v, want [%v]", name, responses, err, expected)
+		}
+	}
+
+	responses, err := userService.QueryUUIDs(context.Background(), []string{"dupname", "DupName"})
+	if err != nil || len(responses) != 2 {
+		t.Errorf("Expected both exact matches, got %v, %v", responses, err)
+	}
+}
+
+// TestRegisterProfileNameIgnoresCase tests that names differing only in case can not be registered
+func TestRegisterProfileNameIgnoresCase(t *testing.T) {
+	userService, _, db, _ := newProfileNameTestService(t)
+	createProfileNameTestUser(t, db, "TestCaps", time.Now())
+
+	_, err := userService.Register(context.Background(), "other@example.com", "password123", "testCAPS", "127.0.0.1")
+	if expected := util.NewForbiddenOperationError("profileName exist"); err != expected {
+		t.Errorf("Expected %v, got %v", expected, err)
+	}
+}
+
+// TestChangeProfileNameIgnoresCase tests renaming with names differing only in case
+func TestChangeProfileNameIgnoresCase(t *testing.T) {
+	userService, tokenService, db, upstream := newProfileNameTestService(t)
+	user := createProfileNameTestUser(t, db, "TestCaps", time.Now())
+	createProfileNameTestUser(t, db, "Other", time.Now())
+	token := tokenService.AcquireToken(&user, nil, nil)
+	exist := util.NewForbiddenOperationError("profileName exist")
+
+	for _, name := range []string{"oTHER", "TestCaps"} {
+		if err := userService.ChangeProfile(context.Background(), token.AccessToken, nil, name); err != exist {
+			t.Errorf("ChangeProfile(%q) = %v, want %v", name, err, exist)
+		}
+	}
+
+	if err := userService.ChangeProfile(context.Background(), token.AccessToken, nil, "testcaps"); err != nil {
+		t.Fatalf("Expected to change capitalisation of own name, got: %v", err)
+	}
+	if len(upstream.lookedUp) != 0 {
+		t.Errorf("Expected no upstream lookup, got %v", upstream.lookedUp)
+	}
+	var saved model.User
+	if err := db.First(&saved, user.ID).Error; err != nil {
+		t.Fatalf("Failed to find user: %v", err)
+	}
+	if saved.ProfileName != "testcaps" {
+		t.Errorf("Expected profile name testcaps, got %s", saved.ProfileName)
+	}
 }
