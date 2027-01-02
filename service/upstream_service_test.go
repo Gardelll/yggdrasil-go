@@ -23,6 +23,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -363,6 +365,35 @@ func TestProfileLookupNoContentClosesCircuit(t *testing.T) {
 	}
 }
 
+func TestLookupProfilePreservesConfiguredQueryParameters(t *testing.T) {
+	const profileID = "1234567890abcdef1234567890abcdef"
+	for _, unsigned := range []bool{false, true} {
+		t.Run(strconv.FormatBool(unsigned), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				query := r.URL.Query()
+				if r.URL.Path != "/profile/"+profileID ||
+					!slices.Equal(query["tenant"], []string{"first", "second"}) ||
+					!slices.Equal(query["unsigned"], []string{strconv.FormatBool(unsigned)}) {
+					t.Errorf("unexpected upstream path and query: %s?%s", r.URL.Path, r.URL.RawQuery)
+				}
+				_, _ = fmt.Fprint(w, `{"id":"`+profileID+`","name":"Alice"}`)
+			}))
+			defer server.Close()
+
+			svc, err := NewUpstreamService(&util.UpstreamConfig{PoolSize: 1, RetryInterval: 100, RecoveryTimeout: 60000}, []*util.UpstreamServiceConfig{
+				{Id: "provider", ProfileURL: server.URL + "/profile/{uuid}?tenant=first&tenant=second&unsigned=old&unsigned=older", Timeout: 2000},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			profile, err := svc.LookupProfile(context.Background(), profileID, unsigned)
+			if err != nil || profile == nil || profile.ID != profileID {
+				t.Fatalf("lookup returned (%+v, %v), want the requested profile", profile, err)
+			}
+		})
+	}
+}
+
 func TestUpstreamBatchDeadlineBoundsPoolWait(t *testing.T) {
 	for _, test := range []struct {
 		name   string
@@ -533,6 +564,84 @@ func TestHasJoinedCircuitDoesNotAffectPublicKeys(t *testing.T) {
 	}
 	if _, err := svc.HasJoined(ctx, "Alice", "test-server", nil); err != ErrAllUpstreamsFailed || joinCalls.Load() != 1 {
 		t.Fatalf("public key lookup affected the hasJoined circuit, error = %v, join calls = %d", err, joinCalls.Load())
+	}
+}
+
+func TestGetPublicKeysInvalidResponseDoesNotCloseCircuit(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		body string
+	}{
+		{"invalid JSON", "<html>Maintenance</html>"},
+		{"null response", "null"},
+		{"no keys", `{"profilePropertyKeys":[],"playerCertificateKeys":[{"publicKey":" "}]}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				switch calls.Add(1) {
+				case 1:
+					w.WriteHeader(http.StatusServiceUnavailable)
+				case 2:
+					_, _ = fmt.Fprint(w, tt.body)
+				default:
+					_, _ = fmt.Fprint(w, `{"profilePropertyKeys":[{"publicKey":" "},{"publicKey":"test-key"},{"publicKey":"test-key"}]}`)
+				}
+			}))
+			defer server.Close()
+			svc, err := NewUpstreamService(&util.UpstreamConfig{PoolSize: 1, RetryInterval: 2, RecoveryTimeout: 60000}, []*util.UpstreamServiceConfig{
+				{Id: "provider", PublicKeysURL: server.URL, Timeout: 2000},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			if _, _, err := svc.GetPublicKeys(ctx); err != ErrAllUpstreamsFailed {
+				t.Fatalf("initial request error = %v, want upstream failure", err)
+			}
+			if keys, complete, err := svc.GetPublicKeys(ctx); keys != nil || complete || err != ErrAllUpstreamsFailed {
+				t.Errorf("invalid probe returned (%+v, %t, %v), want upstream failure", keys, complete, err)
+			}
+			if info := svc.GetUpstreamStatus()["provider"]; info.Status != string(StatusUnavailable) || info.SuccessCount != 0 {
+				t.Errorf("status after invalid probe = %+v, want unavailable with no successes", info)
+			}
+			if _, _, err := svc.GetPublicKeys(ctx); err != ErrAllUpstreamsFailed || calls.Load() != 2 {
+				t.Fatalf("request after invalid probe returned %v, upstream calls = %d, want the circuit to stay open", err, calls.Load())
+			}
+			keys, complete, err := svc.GetPublicKeys(ctx)
+			if err != nil || !complete || keys == nil || len(keys.ProfilePropertyKeys) != 1 || keys.ProfilePropertyKeys[0].PublicKey != "test-key" {
+				t.Fatalf("recovery probe returned (%+v, %t, %v), want one key and a complete response", keys, complete, err)
+			}
+			if info := svc.GetUpstreamStatus()["provider"]; info.Status != string(StatusAvailable) || info.SuccessCount != 1 {
+				t.Fatalf("status after valid probe = %+v, want available after one success", info)
+			}
+		})
+	}
+}
+
+func TestGetPublicKeysKeepsValidPartialResponse(t *testing.T) {
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, "maintenance page")
+	}))
+	defer bad.Close()
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `{"playerCertificateKeys":[{"publicKey":"certificate-key"}]}`)
+	}))
+	defer good.Close()
+	svc, err := NewUpstreamService(&util.UpstreamConfig{PoolSize: 2, RetryInterval: 100, RecoveryTimeout: 60000}, []*util.UpstreamServiceConfig{
+		{Id: "bad", PublicKeysURL: bad.URL, Timeout: 2000},
+		{Id: "good", PublicKeysURL: good.URL, Timeout: 2000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, complete, err := svc.GetPublicKeys(context.Background())
+	if err != nil || complete || keys == nil || len(keys.PlayerCertificateKeys) != 1 || keys.PlayerCertificateKeys[0].PublicKey != "certificate-key" {
+		t.Fatalf("partial key lookup returned (%+v, %t, %v), want the healthy upstream's certificate key", keys, complete, err)
+	}
+	statuses := svc.GetUpstreamStatus()
+	if statuses["bad"].SuccessCount != 0 || statuses["good"].SuccessCount != 1 {
+		t.Fatalf("unexpected upstream stats: bad=%+v, good=%+v", statuses["bad"], statuses["good"])
 	}
 }
 

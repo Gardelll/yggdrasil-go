@@ -27,6 +27,8 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -130,6 +132,7 @@ type UpstreamResponse struct {
 
 	profile          *dto.CompleteProfileResponse
 	bulkProfiles     []*dto.ProfileResponse
+	publicKeys       *dto.PublicKeysResponse
 	transportFailure bool
 }
 
@@ -528,6 +531,7 @@ func (u *upstreamService) requestAllUpstreams(ctx context.Context, req *Upstream
 				upstreamResp.Error = resp.Error
 				upstreamResp.profile = resp.profile
 				upstreamResp.bulkProfiles = resp.bulkProfiles
+				upstreamResp.publicKeys = resp.publicKeys
 
 				if resp.IsSuccess {
 					// 成功路径不带 ErrorMsg：即便底层在 trailer / 部分响应里
@@ -750,13 +754,17 @@ func (u *upstreamService) LookupProfile(ctx context.Context, profileID string, u
 		actualURL := util.ReplaceURLPlaceholders(upstream.ProfileURL, map[string]string{
 			"uuid": profileID,
 		})
-		// Add unsigned query parameter
-		if unsigned {
-			actualURL = fmt.Sprintf("%s?unsigned=true", actualURL)
-		} else {
-			actualURL = fmt.Sprintf("%s?unsigned=false", actualURL)
+		parsedURL, err := url.Parse(actualURL)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse ProfileURL: %w", err)
 		}
-		return u.querySingleProfile(ctx, upstream, actualURL)
+		query, err := url.ParseQuery(parsedURL.RawQuery)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse ProfileURL query: %w", err)
+		}
+		query.Set("unsigned", strconv.FormatBool(unsigned))
+		parsedURL.RawQuery = query.Encode()
+		return u.querySingleProfile(ctx, upstream, parsedURL.String())
 	})
 
 	// Log the request
@@ -897,8 +905,27 @@ func (u *upstreamService) GetPublicKeys(ctx context.Context) (*dto.PublicKeysRes
 
 	// Send concurrent requests
 	result := u.requestAllUpstreams(ctx, req, func(ctx context.Context, upstream *UpstreamServiceState) (*UpstreamResponse, error) {
-		// Use configured PublicKeysURL (no placeholders needed)
-		return u.doHTTPRequestWithFullURL(ctx, upstream, "GET", upstream.PublicKeysURL, nil)
+		resp, err := u.doHTTPRequestWithFullURL(ctx, upstream, http.MethodGet, upstream.PublicKeysURL, nil)
+		if err != nil || !resp.IsSuccess {
+			return resp, err
+		}
+
+		var keys dto.PublicKeysResponse
+		if err := json.Unmarshal(resp.Body, &keys); err != nil {
+			resp.IsSuccess = false
+			resp.Error = fmt.Errorf("failed to parse public keys: %w", err)
+			return resp, nil
+		}
+		emptyKey := func(key dto.PublicKeyItem) bool { return strings.TrimSpace(key.PublicKey) == "" }
+		keys.ProfilePropertyKeys = slices.DeleteFunc(keys.ProfilePropertyKeys, emptyKey)
+		keys.PlayerCertificateKeys = slices.DeleteFunc(keys.PlayerCertificateKeys, emptyKey)
+		if len(keys.ProfilePropertyKeys) == 0 && len(keys.PlayerCertificateKeys) == 0 {
+			resp.IsSuccess = false
+			resp.Error = fmt.Errorf("%w: no public keys in response", ErrInvalidResponse)
+			return resp, nil
+		}
+		resp.publicKeys = &keys
+		return resp, nil
 	})
 
 	// Log the request
@@ -916,36 +943,17 @@ func (u *upstreamService) GetPublicKeys(ctx context.Context) (*dto.PublicKeysRes
 
 	profileKeyMap := make(map[string]dto.PublicKeyItem) // Deduplicate by public key string
 	playerKeyMap := make(map[string]dto.PublicKeyItem)
-	upstreamsWithKeys := 0
 
 	for _, resp := range result.AllResults {
 		if !resp.IsSuccess {
 			continue
 		}
 
-		var keysResp dto.PublicKeysResponse
-		if err := json.Unmarshal(resp.Body, &keysResp); err != nil {
-			log.Printf("Warning: failed to parse public keys from %s: %v", resp.UpstreamID, err)
-			continue
+		for _, key := range resp.publicKeys.ProfilePropertyKeys {
+			profileKeyMap[key.PublicKey] = key
 		}
-		hasKeys := false
-		// Merge profile property keys (deduplicate by public key value)
-		for _, key := range keysResp.ProfilePropertyKeys {
-			if strings.TrimSpace(key.PublicKey) != "" {
-				hasKeys = true
-				profileKeyMap[key.PublicKey] = key
-			}
-		}
-
-		// Merge player certificate keys (deduplicate by public key value)
-		for _, key := range keysResp.PlayerCertificateKeys {
-			if strings.TrimSpace(key.PublicKey) != "" {
-				hasKeys = true
-				playerKeyMap[key.PublicKey] = key
-			}
-		}
-		if hasKeys {
-			upstreamsWithKeys++
+		for _, key := range resp.publicKeys.PlayerCertificateKeys {
+			playerKeyMap[key.PublicKey] = key
 		}
 	}
 
@@ -957,11 +965,7 @@ func (u *upstreamService) GetPublicKeys(ctx context.Context) (*dto.PublicKeysRes
 		mergedKeys.PlayerCertificateKeys = append(mergedKeys.PlayerCertificateKeys, key)
 	}
 
-	if len(mergedKeys.ProfilePropertyKeys) == 0 && len(mergedKeys.PlayerCertificateKeys) == 0 {
-		return nil, false, errors.New("no public keys retrieved from any upstream")
-	}
-
-	return mergedKeys, upstreamsWithKeys == len(u.upstreams), nil
+	return mergedKeys, result.SuccessCount == len(u.upstreams), nil
 }
 
 // LookupByName queries a single player profile by username
